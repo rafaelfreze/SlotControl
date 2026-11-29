@@ -87,10 +87,6 @@
       "schedule": "* * * * *"
     },
     {
-      "path": "/api/cron/coinops-finops",
-      "schedule": "17 */6 * * *"
-    },
-    {
       "path": "/api/cron/coinops-asset-health",
       "schedule": "7,37 * * * *"
     }

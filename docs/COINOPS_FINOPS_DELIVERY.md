@@ -8,6 +8,13 @@ Este documento registra implementação, evidência, limites e procedimento de
 operação. O fechamento remoto abaixo foi observado em 27/09/2026, entre 01:04
 e 01:23 UTC. Código/teste local não é confundido com evidência de Production.
 
+**Política vigente Vercel V1.2 — 29/11/2026:** FinOps administrativo passa a
+execução sob demanda. A agenda Vercel deixa de chamar `coinops-finops` a cada
+seis horas. O fechamento de fornecedores permanece no coordenador global já
+existente, dia 1 às 17h America/Campo_Grande, para o mês anterior. Nenhum novo
+cron mensal foi criado; a projeção corrente desta tela não comprova fechamento
+nem fatura. As evidências remotas antigas abaixo continuam históricas.
+
 ## 1. Escopo e separação financeira
 
 O módulo `/custos-operacao` é exclusivo do ADMIN proprietário do operador.
@@ -33,7 +40,7 @@ ADMIN autenticado ── GET /api/coinops-finops ── snapshots persistidos
        ├─ POST action=SYNC ── lease + cooldown ─┐
        └─ ajuste manual ── auditoria ─────────┤
                                               ↓
-Cron próprio autenticado ── syncFinops ── fontes read-only / estimativas
+Atualização ADMIN sob demanda ── syncFinops ── fontes read-only / estimativas
                                               ↓
                             modelo + FX + capital + capacidade
                                               ↓
@@ -57,9 +64,16 @@ consultas de billing, Binance nem reconciliação.
 
 ## 3. Frequência e uso administrativo
 
-Cron próprio: `/api/cron/coinops-finops`, expressão `17 */6 * * *`, UTC,
-autenticado pelo `CRON_SECRET` existente. Duração máxima: 300 segundos.
-Não é o cron de trading/watchdog e não compartilha seus locks.
+O antigo cron `/api/cron/coinops-finops` (`17 */6 * * *`, UTC) foi retirado
+de `apps/web/vercel.json`. Isso evita 120 disparos nominais em 30 dias. A rota
+continua autenticada pelo `CRON_SECRET` para uso operacional controlado, sem
+agenda própria; não é substituída por outro agendamento diário ou mensal.
+Não é o cron de trading/watchdog e não compartilha seus locks. LIVE, monitor,
+Capacity Manager, Watchdog, push e reconciliação permanecem intactos.
+
+O coordenador mensal global é responsável pela conferência oficial do mês
+anterior. Não chamar automaticamente `syncAllFinops` como fechamento: seu
+modelo consulta o mês corrente, podendo trazer consumo ainda não faturado.
 
 O botão **Atualizar dados** usa o mesmo worker e separa dois relógios:
 
@@ -80,6 +94,8 @@ parcial/indisponível; não converte saldo antigo em saldo atual.
 
 A UI aguarda o GET do snapshot persistido após o POST antes de exibir sucesso e
 novos números. Recarregar a página só lê snapshots, sem polling de fornecedores.
+Não existe promessa de nova coleta automática ao terminar o cooldown. A idade
+das fontes continua sendo exibida; evidência antiga não é promovida a atual.
 Datas de coleta operacional e fornecedores ficam separadas no topo. O botão
 **Início**, visível e fixo no mobile, retorna a `/automacao` preservando ambiente,
 conta e mercado em parâmetros validados, sem URL externa de retorno.
