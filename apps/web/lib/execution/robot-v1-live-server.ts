@@ -62,6 +62,7 @@ import { AccountOrderNotSubmitted } from "./account-order-unsent-proof";
 import { mayAttestUnsentEntry } from "./live-unsent-entry-recovery";
 import { liveQuoteBalanceCheck } from "./live-quote-balance";
 import { liveBnbFeeBalanceCheck } from "./live-bnb-fee-balance";
+import { readLiveBnbFeeAlerts } from "./live-bnb-fee-alert-read";
 import { configuredEngineSlotCount, hasCompletePhysicalSlotSet } from "./engine-slot-topology";
 import { withLiveObservationRetryBudget } from "./live-observation-retry-budget";
 
@@ -1663,11 +1664,19 @@ async function confirmCapitalRefreshes(service: Service, run: Run, ledger: Ledge
   const rows = await readCapitalRefreshEvents(service, run);
   const confirmed = new Set(rows.filter((r) => r.event_type.endsWith("CONFIRMED"))
     .map((r) => r.details?.refresh_key));
+  let ordersByClientId: Map<string, Order> | undefined;
   for (const row of rows) {
     const d = row.details;
     if (row.event_type !== "NEXT_BUY_CAPITAL_REFRESH_PLANNED" || !d || confirmed.has(d.refresh_key)) continue;
-    const old = ledger.orders.find((o) => o.client_order_id === d.old_client_order_id);
-    const next = ledger.orders.find((o) => o.client_order_id === d.new_client_order_id);
+    // Build only for unconfirmed plans. Preserve Array.find's first-match
+    // semantics without scanning all orders again for every audit row.
+    if (!ordersByClientId) {
+      ordersByClientId = new Map<string, Order>();
+      for (const order of ledger.orders) if (!ordersByClientId.has(order.client_order_id))
+        ordersByClientId.set(order.client_order_id, order);
+    }
+    const old = d.old_client_order_id === undefined ? undefined : ordersByClientId.get(d.old_client_order_id);
+    const next = d.new_client_order_id === undefined ? undefined : ordersByClientId.get(d.new_client_order_id);
     if (!old || !next || old.side !== "BUY" || next.side !== "BUY" || next.purpose !== "ENTRY"
       || old.slot_id !== next.slot_id || old.operation_sequence !== next.operation_sequence
       || old.status !== "CANCELED" || amount(old.executed_quantity) !== 0 || !old.trades_reconciled
@@ -1688,24 +1697,15 @@ async function holdEntryForBnbFeeBalance(service: Service, run: Run, slot: Slot,
     // Fail closed for this BUY, but keep reconciling resident TP and fills.
     return "BNB_FEE_READ_HOLD" as const;
   }
-  const readKey = `LIVE_RUN:${run.id}:BNB_FEE_READ`;
-  const readCheckpoint = await service.from("robot_v1_live_alerts").select("code,resolved_at")
-    .eq("trading_engine_id", run.trading_engine_id).eq("exchange_account_id", run.exchange_account_id)
-    .eq("alert_key", readKey).is("resolved_at", null).maybeSingle();
-  if (readCheckpoint.error) throw new Error("COINOPS_LIVE_BNB_FEE_BALANCE_ALERT_UNAVAILABLE");
-  if (readCheckpoint.data?.resolved_at === null) {
+  const { readKey, alertKey, readCheckpoint, prior } = await readLiveBnbFeeAlerts(service, run);
+  if (readCheckpoint?.resolved_at === null) {
     const resolved = await service.from("robot_v1_live_alerts").update({ resolved_at: new Date().toISOString() })
       .eq("trading_engine_id", run.trading_engine_id).eq("exchange_account_id", run.exchange_account_id)
       .eq("alert_key", readKey).eq("code", "COINOPS_LIVE_BNB_FEE_BALANCE_UNAVAILABLE").is("resolved_at", null);
     if (resolved.error) throw new Error("COINOPS_LIVE_BNB_FEE_BALANCE_ALERT_RESOLVE_FAILED");
   }
-  const alertKey = `LIVE_RUN:${run.id}:BNB_FEE_BALANCE`;
-  const prior = await service.from("robot_v1_live_alerts").select("code,resolved_at")
-    .eq("trading_engine_id", run.trading_engine_id).eq("exchange_account_id", run.exchange_account_id)
-    .eq("alert_key", alertKey).maybeSingle();
-  if (prior.error) throw new Error("COINOPS_LIVE_BNB_FEE_BALANCE_ALERT_UNAVAILABLE");
   if (!evidence.sufficient) {
-    if (!prior.data || prior.data.resolved_at !== null) {
+    if (!prior || prior.resolved_at !== null) {
       await event(service, run, `BNB_FEE_BALANCE_HOLD:${slot.id}:${slot.operation_sequence}:${state.observed_at}`,
         "ENTRY_BNB_FEE_BALANCE_HOLD", slot.slot_number, evidence);
       const saved = await service.from("robot_v1_live_alerts").upsert({ ...owned(run), asset: run.asset,
@@ -1716,7 +1716,7 @@ async function holdEntryForBnbFeeBalance(service: Service, run: Run, slot: Slot,
     }
     return "BNB_FEE_BALANCE_HOLD" as const;
   }
-  if (prior.data?.resolved_at === null) {
+  if (prior?.resolved_at === null) {
     const resolved = await service.from("robot_v1_live_alerts").update({ resolved_at: new Date().toISOString() })
       .eq("trading_engine_id", run.trading_engine_id).eq("exchange_account_id", run.exchange_account_id)
       .eq("alert_key", alertKey).eq("code", "COINOPS_LIVE_BNB_FEE_RESERVE_MISSING").is("resolved_at", null);
