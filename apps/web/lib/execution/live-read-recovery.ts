@@ -261,19 +261,31 @@ export function isLedgerTlsReadRecovery(code: string | null, details?: ReadRecov
     && Number(details.read_attempts) <= 2;
 }
 
+/** Order JSON failures require the same settled proof for the captured legacy
+ * signature and the new stale checkpoint, without admitting other HTTP200 faults. */
+export function isLedgerOrderJsonReadRecovery(code: string | null, details?: ReadRecoveryDetails | null) {
+  if (details?.read_path !== "ledger/orders" || details.http_status !== 200
+    || details.provider_code !== undefined && details.provider_code !== null) return false;
+  return code === "COINOPS_LIVE_LEDGER_READ_FAILED" && details.root_code === code
+    && details.stage === "LOAD_LEDGER" && details.read_attempts === 1
+    || code === "COINOPS_LIVE_LEDGER_READ_STALE"
+    && details.root_code === "COINOPS_LIVE_LEDGER_READ_UNAVAILABLE" && details.read_attempts === 2;
+}
+
 /** Only a previously blocked ACTIVE run that has just passed its full
  * reconciliation may use the existing guarded resume path automatically. */
 export function mayRecoverReadOutage(status: string, reconciledStatus: string,
   alertCode: string | null, details?: ReadRecoveryDetails | null): boolean {
+  const provenLedgerRead = isLedgerTlsReadRecovery(alertCode, details) || isLedgerOrderJsonReadRecovery(alertCode, details);
   return status === "ACTIVE" && reconciledStatus === "OK"
-    && (!NON_RECOVERABLE_READ_ROOTS.has(String(details?.root_code)) || isLedgerTlsReadRecovery(alertCode, details))
+    && (!NON_RECOVERABLE_READ_ROOTS.has(String(details?.root_code)) || provenLedgerRead)
     && (details?.root_code !== "COINOPS_LIVE_EVENT_PERSIST_FAILED" || isAuditEventRecovery(alertCode, details))
     && (details?.read_path !== "ledger/reset_recovery_milestone" || isResetMilestoneReadRecovery(alertCode, details))
     && (details?.read_path !== "ledger/ath_profile" || isAthProfileReadRecovery(alertCode, details))
     && (details?.root_code !== "EXECUTOR_BINANCE_RATE_LIMITED" || isRateLimitReadRecovery(alertCode, details))
     && (!(String(details?.read_path).startsWith("market/ath_ticker/")
       || String(details?.root_code).startsWith("COINOPS_LIVE_ATH_PRICE_")) || isAthTickerReadRecovery(alertCode, details))
-    && (isLedgerTlsReadRecovery(alertCode, details)
+    && (provenLedgerRead
       || isAthTickerReadRecovery(alertCode, details)
       || isRateLimitReadRecovery(alertCode, details)
       || isAthProfileReadRecovery(alertCode, details)

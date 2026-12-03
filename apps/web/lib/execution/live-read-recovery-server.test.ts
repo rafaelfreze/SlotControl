@@ -5,7 +5,7 @@ import * as slotTopology from "./engine-slot-topology.ts";
 import ts from "typescript";
 import { verifiedReadRecoveryAlert, isPermissionStateReadRecovery, assertPermissionReadRecoveryOrders,
   operatorRecoveryAlert, isAccountBudgetAlertRecovery, isCapitalAuditReadRecovery, isAuditEventRecovery, isResetAuditReplayRecovery,
-  isResetMilestoneReadRecovery, isLedgerTlsReadRecovery, isAthProfileReadRecovery, isAthTickerReadRecovery, isRateLimitReadRecovery, isMonthlyPriorityAuditReplayRecovery,
+  isResetMilestoneReadRecovery, isLedgerTlsReadRecovery, isLedgerOrderJsonReadRecovery, isAthProfileReadRecovery, isAthTickerReadRecovery, isRateLimitReadRecovery, isMonthlyPriorityAuditReplayRecovery,
   assertAuditEventRecoveryEvidence, READ_RECOVERY_DIAGNOSTIC_KEYS, type ReadRecoveryAlert } from "./live-read-recovery.ts";
 import { readLiveExposure } from "./live-exposure-read.ts";
 import { completeLedgerRead } from "./complete-ledger-read.ts";
@@ -210,7 +210,8 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
   let athReads = 0;
   let monthlyEventReads = 0;
   const settledProof = options.ratePrepared || options.operatorRecovery || options.budgetMetadataRecovery || options.capitalAuditRecovery || options.athRecovery
-    || options.auditEventRecovery || options.alerts?.some(group => group.some(alert => isLedgerTlsReadRecovery(alert.code, alert.details)));
+    || options.auditEventRecovery || options.alerts?.some(group => group.some(alert =>
+      isLedgerTlsReadRecovery(alert.code, alert.details) || isLedgerOrderJsonReadRecovery(alert.code, alert.details)));
   const service = { from(table: string) {
     const filters: Record<string, unknown> = {};
     let mutation: Record<string, unknown> | null = null;
@@ -430,7 +431,7 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
     "node:crypto": { randomUUID: () => "lease" },
     "./live-read-recovery": { verifiedReadRecoveryAlert, isPermissionStateReadRecovery, assertPermissionReadRecoveryOrders,
       operatorRecoveryAlert, isAccountBudgetAlertRecovery, isCapitalAuditReadRecovery, isAuditEventRecovery, isResetAuditReplayRecovery,
-      isResetMilestoneReadRecovery, isLedgerTlsReadRecovery, isAthProfileReadRecovery, isAthTickerReadRecovery, isRateLimitReadRecovery, isMonthlyPriorityAuditReplayRecovery,
+      isResetMilestoneReadRecovery, isLedgerTlsReadRecovery, isLedgerOrderJsonReadRecovery, isAthProfileReadRecovery, isAthTickerReadRecovery, isRateLimitReadRecovery, isMonthlyPriorityAuditReplayRecovery,
       assertAuditEventRecoveryEvidence, READ_RECOVERY_DIAGNOSTIC_KEYS },
     "../supabase/env": { getSupabaseDataSchema: () => "coinops", getCoinOpsServiceTenantId: () => "tenant" },
     "../supabase/service-role": { createServiceRoleClient: () => service },
@@ -525,6 +526,49 @@ test("legacy525 recovery proves settled decisions twice, complete protection and
     await assert.rejects(blocked.run(), /INCIDENT_CHANGED/);
     assert.equal(blocked.writes.some(w => w.data.kill_switch === false), false);
   }
+});
+
+test("order JSON recovery preserves 25 TPs with no BUY when all slots are occupied", async () => {
+  const firstSeen = new Date(Date.now() - 60_000).toISOString();
+  for (const [code, root, attempts] of [
+    ["COINOPS_LIVE_LEDGER_READ_FAILED", "COINOPS_LIVE_LEDGER_READ_FAILED", 1],
+    ["COINOPS_LIVE_LEDGER_READ_STALE", "COINOPS_LIVE_LEDGER_READ_UNAVAILABLE", 2],
+  ] as const) {
+    const incident = { ...known, first_seen_at: firstSeen, last_seen_at: firstSeen, code, details: {
+      root_code: root, stage: "LOAD_LEDGER", read_path: "ledger/orders", http_status: 200, read_attempts: attempts,
+    } };
+    const safe = fixture({ alerts: [[incident]], fullOpenPermission: true });
+    assert.equal(safe.slots.filter(slot => slot.entry_state === "OPEN").length, 25);
+    assert.equal(safe.orders.filter(order => order.side === "SELL").length, 25);
+    assert.equal((await safe.run()).status, "RESUMED");
+    assert.equal(safe.calls.filter(call => call === "operator-intent-read").length, 2);
+    assert.equal(safe.calls.filter(call => call === "operator-dispatch-read").length, 2);
+    assert.ok(safe.writes.every(write => !["robot_v1_live_orders", "robot_v1_live_slots", "robot_v1_live_slot_accounts"]
+      .includes(write.table)));
+    for (const condition of [{ missingTp: true }, { duplicateSlot: true }, { operatorPendingDispatch: true },
+      { operatorLateUnsettledDecision: true }, { configPending: true }]) {
+      const blocked = fixture({ alerts: [[incident]], fullOpenPermission: true, ...condition });
+      await assert.rejects(blocked.run());
+      assert.ok(blocked.writes.every(write => write.data.kill_switch !== false && !write.data.resolved_at));
+    }
+    const changed = { ...incident, details: { ...incident.details, provider_code: "42501" } };
+    const raced = fixture({ alerts: [[incident], [changed]], fullOpenPermission: true });
+    await assert.rejects(raced.run(), /INCIDENT_CHANGED/);
+    assert.ok(raced.writes.every(write => write.data.kill_switch !== false));
+  }
+});
+
+test("legacy 200 recovery requires the exact order-read fingerprint and later reconciliation", async () => {
+  const code = "COINOPS_LIVE_LEDGER_READ_FAILED";
+  const details = { root_code: code, stage: "LOAD_LEDGER", read_path: "ledger/orders", http_status: 200, read_attempts: 1 };
+  for (const patch of [{ stage: "ARM_ENTRY" }, { read_path: "ledger/slots" },
+    { provider_code: "42501" }, { http_status: 400 }, { read_attempts: 2 }])
+    assert.equal(isLedgerOrderJsonReadRecovery(code, { ...details, ...patch }), false);
+  const future = new Date(Date.now() + 60_000).toISOString();
+  const incident = { ...known, code, details, first_seen_at: future, last_seen_at: future };
+  const blocked = fixture({ alerts: [[incident]], fullOpenPermission: true });
+  await assert.rejects(blocked.run(), /LEDGER_ORDER_JSON_RECOVERY_UNPROVEN/);
+  assert.ok(blocked.writes.every(write => write.data.kill_switch !== false && !write.data.resolved_at));
 });
 
 test("verified recovery claims lease, proves fresh health/protection and conditionally resolves only its incident", async () => {

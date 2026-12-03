@@ -119,6 +119,47 @@ test("status zero with an upstream code or an unrecognized envelope remains fail
   }
 });
 
+test("a 200 response with invalid order JSON retries only the observation and discards the payload", async () => {
+  for (const restored of [true, false]) {
+    let requests = 0;
+    const rows = [{ id: "own-order" }];
+    const client = createClient("https://offline.invalid", "offline-fixture-not-a-secret", {
+      db: { schema: "coinops" }, auth: { persistSession: false, autoRefreshToken: false },
+      global: { fetch: async (_url, init) => {
+        assert.equal(init?.method, "GET");
+        assert.equal(init?.body, undefined);
+        if (++requests === 2 && restored) return Response.json(rows);
+        return new Response('{"PRIVATE_FIXTURE":', { status: 200 });
+      } },
+    });
+    const read = () => boundedLedgerRead((deadline, attempt) => observeLedgerRows("orders",
+      client.from("robot_v1_live_orders").select("id").abortSignal(deadline), deadline, attempt));
+    if (restored) assert.deepEqual(await read(), rows);
+    else await assert.rejects(read(), error => {
+      assert.ok(error instanceof readErrors.LiveReadUnavailable);
+      const evidence = readErrors.liveFailureEvidence(error, "LOAD_LEDGER", "LIVE_CRON");
+      assert.deepEqual(evidence, { stage: "LOAD_LEDGER", source: "ENGINE",
+        root_code: "COINOPS_LIVE_LEDGER_READ_UNAVAILABLE", read_path: "ledger/orders",
+        read_attempts: 2, http_status: 200 });
+      assert.ok(!JSON.stringify(error).includes("PRIVATE_FIXTURE"));
+      return true;
+    });
+    assert.equal(requests, 2);
+  }
+});
+
+test("other reads, coded responses and non-collection order data remain fail-closed", async () => {
+  const envelope = { data: null, error: { message: "invalid JSON" }, status: 200, count: null, success: false };
+  const deadline = AbortSignal.timeout(5_000);
+  await assert.rejects(observeLedgerRows("slots", Promise.resolve(envelope), deadline, 1), readErrors.LiveLedgerReadFailed);
+  await assert.rejects(observeLedgerRows("orders", Promise.resolve({
+    ...envelope, error: { message: "permission denied", code: "42501" },
+  }), deadline, 1), readErrors.LiveLedgerReadFailed);
+  await assert.rejects(observeLedgerRows("orders", Promise.resolve({
+    ...envelope, error: null, data: { unexpected: true } as unknown as { id: string }[],
+  }), deadline, 1), /LEDGER_INCOMPLETE/);
+});
+
 test("singleton GET passes SDK rejection evidence through and distinguishes a missing row", async () => {
   const row = { id: "own-operator" };
   let requests = 0;

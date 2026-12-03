@@ -36,6 +36,12 @@ export async function observeLedgerRows<T>(resource: Resource, query: PromiseLik
       && result.data === null && result.count === null && result.statusText === "";
     const network = status === 0 && (sdkReadRejected || typeof provider.message === "string"
       && /^TypeError:\s*fetch failed(?:\s|$)/.test(provider.message));
+    // PostgREST JS returns this envelope when JSON.parse fails on a successful
+    // response. A malformed order page must be discarded and read again.
+    const invalidOrderJson = resource === "orders" && status === 200
+      && result.success === false && result.data === null && result.count === null
+      && Object.keys(provider).length === 1 && Object.hasOwn(provider, "message")
+      && typeof provider.message === "string" && provider.message.length > 0;
     // A deadline never overrides a real permission/schema/identity error.
     const connection = CONNECTION_CODES.has(code) && ([503, 504].includes(status ?? -1)
       || code === "57014" && status === 500);
@@ -43,7 +49,7 @@ export async function observeLedgerRows<T>(resource: Resource, query: PromiseLik
       // Cloudflare525 is an origin TLS handshake failure, not a DB/schema
       // verdict. This GET-only boundary still enforces the same two attempts
       // and persistent-outage checkpoint. Never ignore a provider error code.
-      && (deadline.aborted || network || [502, 503, 504, 525].includes(status ?? -1)))
+      && (deadline.aborted || network || invalidOrderJson || [502, 503, 504, 525].includes(status ?? -1)))
       throw new LiveReadUnavailable("COINOPS_LIVE_LEDGER_READ_UNAVAILABLE", path, attempt, status, code);
     throw new LiveLedgerReadFailed(path, attempt, status, code);
   }

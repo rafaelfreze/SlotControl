@@ -98,3 +98,29 @@ persistir. A retomada automática do bloqueio por atraso exige nova
 reconciliação íntegra e os guardas existentes. Resposta HTTP de permissão,
 schema, conjunto incompleto e ordens ambíguas conservam o fail-closed.
 Nenhuma mutação recebe retry por essa mudança.
+
+## Página de ordens com JSON inválido em 02/12/2026
+
+Em Thyely SOL/BRL, no Executor 01, o alerta persistiu após o retorno da
+reconciliação. O diagnóstico de `LOAD_LEDGER` registrou HTTP 200,
+`ledger/orders`, tentativa 1 e nenhum código do provedor. Na versão
+2.108.2 do SDK, o GET de coleção com esse resultado falha ao interpretar
+o corpo como JSON. O conteúdo original e a origem do corpo inválido não
+estão disponíveis. O ciclo continuou com 25 posições OPEN, cobertas por
+25 TPs correspondentes na Binance; com a grade cheia, não havia NEXT BUY.
+
+O envelope exato de JSON inválido no GET de ordens descarta o snapshot e
+permite a segunda leitura do conjunto dentro do orçamento existente.
+Respostas com código do provedor, outras leituras e coleções JSON com
+estrutura incompatível conservam as verificações existentes.
+
+O incidente legado exige exatamente `LOAD_LEDGER` + `ledger/orders` +
+HTTP 200 + tentativa 1 + ausência de código do provedor. Tanto esse caso
+quanto o novo checkpoint de exaustão específico exigem reconciliação
+posterior ao incidente e fresca, ciclo ACTIVE, ledger e TP completos,
+ownership, caps, ausência de mudança de configuração e duas provas de
+decisões e despachos assentados antes do CAS sob lease. O cron LIVE
+revalida a saúde e o Watchdog confirma o fechamento. A retomada não
+envia nem cancela ordens. A regressão offline usa o SDK real com corpo
+malformado e testa o ciclo 25/25 ocupado, conflito de diagnóstico e
+provas de proteção ausentes.
