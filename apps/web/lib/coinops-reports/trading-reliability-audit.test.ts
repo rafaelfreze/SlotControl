@@ -27,7 +27,10 @@ test("v22 publishes the observation and recurrence contract without claiming mis
   assert.equal(permission?.value, "TYPED_GET_OUTAGE_NO_PERMISSION_OR_WRITE_RETRY");
   assert.equal(permission?.version, 1);
   assert.match(String(permission?.notes), /create\/cancel não recebem retry/);
-  assert.match(String(permission?.notes), /segurança atual, não a causa upstream histórica/);
+  assert.match(String(permission?.notes), /A causa upstream histórica permanece desconhecida/);
+  assert.match(String(permission?.notes), /ASSERT_PROTECTION.*BUY já residente/);
+  assert.match(String(permission?.notes), /CREATE_TP com ACK/);
+  assert.match(String(permission?.notes), /PROVEN_NEVER_SUBMITTED/);
   assert.match(String(rule?.notes), /UNKNOWN, não 0%/);
   assert.match(String(rule?.notes), /RECURRENCE_REGRESSION/);
   assert.equal(rule?.version, 5);

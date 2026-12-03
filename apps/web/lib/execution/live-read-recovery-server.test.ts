@@ -20,6 +20,7 @@ import * as monthlyAudit from "./monthly-priority-audit.ts";
 import { cumulativeSlotGoal } from "./cumulative-slot-goal.ts";
 import { athTickerReadPath } from "./ath-ticker-read.ts";
 import { proveUndispatchedRateLimitEntry } from "./rate-limit-read-recovery.ts";
+import { isConfirmedFilledSnapshotRace } from "./live-order-snapshot-race.ts";
 
 const known = { alert_key: "LIVE_RUN:run-a:CRITICAL", code: "COINOPS_LIVE_MONITOR_EXECUTOR_UNHEALTHY",
   first_seen_at: "2026-09-27T00:00:12.000Z", last_seen_at: "2026-09-27T00:00:12.000Z" };
@@ -119,6 +120,8 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
   permissionPendingDispatch?: boolean; permissionProofDenied?: boolean;
   permissionLateDecision?: boolean; permissionLateDispatch?: boolean;
   permissionSiblingOrder?: boolean; permissionExpectedCutoff?: string;
+  protectedFill?: { at: string; tpStatus?: "NEW" | "FILLED"; missingArchive?: boolean; badFill?: boolean;
+    staleReconciliation?: boolean; badAck?: boolean; ambiguousArchive?: boolean; extraBuy?: boolean };
   bnbFree?: number; staleBnb?: boolean; unknownBnb?: boolean; runStatus?: "ACTIVE" | "PAUSED";
   operatorRecovery?: boolean; operatorPendingDispatch?: boolean; operatorUnsettledDecision?: boolean;
   operatorLatePendingDispatch?: boolean; operatorLateUnsettledDecision?: boolean;
@@ -175,7 +178,8 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
   if (options.duplicateSlot) slots[24].slot_number = slots[0].slot_number;
   const orders = [{ ...scope, id: "order-tp", run_id: run.id, slot_id: "slot-0", side: "SELL",
     status: options.operatorOrderStatus ?? "NEW",
-    client_order_id: options.operatorClientOrderId ?? "owned:tp", exchange_order_id: "tp-a", submission_guarded_at: known.last_seen_at,
+    client_order_id: options.operatorClientOrderId ?? "owned:tp", exchange_order_id: "tp-a" as string | null,
+    submission_guarded_at: known.last_seen_at as string | null,
     executed_quantity: options.operatorExecutedQuantity ?? 0, cumulative_quote: 0, reserved_notional_brl: 0, trades_reconciled: false,
     price: 650, requested_quantity: 1, created_at: "2026-09-25T00:00:00Z" }];
   if (options.caixetaLayout) {
@@ -200,6 +204,29 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
   if (options.fullOpenPermission) for (let index = 1; index < 25; index++) orders.push({ ...orders[0],
     id: `order-tp-${index + 1}`, slot_id: `slot-${index}`, client_order_id: `owned:tp-${index + 1}`,
     exchange_order_id: `tp-${index + 1}` });
+  const protectedFill = options.protectedFill;
+  const afterProtection = (offset: number) => new Date(Date.parse(protectedFill!.at) + offset).toISOString();
+  const protectedBuy = { ...orders[0], id: "old-entry", client_order_id: "owned:old-entry",
+    exchange_order_id: "101", slot_id: "slot-1", operation_sequence: 1, side: "BUY", purpose: "ENTRY",
+    status: "FILLED", price: 630, executed_quantity: 1, cumulative_quote: 630, trades_reconciled: true };
+  const protectedTp = { ...orders[0], id: "later-tp", client_order_id: "owned:later-tp",
+    exchange_order_id: "102", slot_id: "slot-1", operation_sequence: 1, side: "SELL", purpose: "TP",
+    status: protectedFill?.tpStatus ?? "FILLED", price: 650, executed_quantity: 1, cumulative_quote: 650,
+    trades_reconciled: true, strategy_decision_id: "protection-decision" };
+  if (protectedFill) {
+    if (protectedFill.staleReconciliation) run.last_reconciled_at = protectedFill.at;
+    orders.push({ ...protectedBuy, created_at: afterProtection(-180_000), submission_guarded_at: afterProtection(-175_000) });
+    Object.assign(protectedTp, { created_at: afterProtection(5_000), submission_guarded_at: afterProtection(6_000) });
+    if (protectedTp.status === "NEW") {
+      Object.assign(protectedTp, { executed_quantity: 0, cumulative_quote: 0, trades_reconciled: false });
+      Object.assign(slots[1], { entry_state: "OPEN", position_quantity: 1, operation_sequence: 1 });
+    }
+    orders.push(protectedTp);
+    orders.push({ ...orders[0], id: "old-unsent", client_order_id: "owned:old-unsent", side: "BUY", status: "CANCELED",
+      trades_reconciled: true, exchange_order_id: null, submission_guarded_at: protectedFill.ambiguousArchive ? known.last_seen_at : null });
+    if (protectedFill.extraBuy) orders.push({ ...orders[0], id: "open-buy", client_order_id: "owned:open-buy",
+      exchange_order_id: "103", side: "BUY", slot_id: "slot-2" });
+  }
   let alertReads = 0;
   let bulkReads = 0;
   let operatorIntentReads = 0;
@@ -303,10 +330,14 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
               ...(operatorIntentReads > 1 ? options.rateLateDecisionChange : {}) }];
           } else {
             operatorIntentReads++;
-            const cutoff = options.permissionExpectedCutoff ?? "2026-09-26T23:58:42.000Z";
+            const cutoff = protectedFill ? afterProtection(-90_000) : options.permissionExpectedCutoff ?? "2026-09-26T23:58:42.000Z";
             assert.equal(filters.or, `created_at.gte.${cutoff},dispatched_at.gte.${cutoff},result.neq.COMPLETED,result.is.null`);
-            data = options.permissionRecentDecision || options.permissionUnsettledDecision
-              || options.permissionLateDecision && operatorIntentReads > 1 ? [{ id: "unsettled-decision" }] : [];
+            const other = options.permissionRecentDecision || options.permissionUnsettledDecision
+              || options.permissionLateDecision && operatorIntentReads > 1;
+            data = [...(protectedFill ? [{ decision_id: "protection-decision", cycle_id: run.id, slot_id: "slot-1",
+              operation_sequence: 1, action_type: "CREATE_TP", result: "COMPLETED",
+              exchange_ack_at: protectedFill.badAck ? null : afterProtection(6_000) }] : []),
+            ...(other ? [{ id: "unsettled-decision" }] : [])];
           }
         } else {
           assert.equal(filters.acknowledged_at, null);
@@ -326,6 +357,15 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
       else if (table === "account_quote_caps") data = { ...scope, hard_cap_quote: 275 };
       else if (table === "robot_v1_live_events") {
         if (!mutation) {
+          if (filters.event_type === "MONTHLY_GRID_REPAIRED" && protectedFill) {
+            calls.push("archive-proof");
+            assert.equal(filters.run_id, run.id);
+            assert.equal(filters.trading_engine_id, "engine-a");
+            assert.deepEqual(filters.event_key, ["MONTHLY_GRID_REPAIRED:old-unsent"]);
+            return { data: protectedFill.missingArchive ? [] : [{ event_key: "MONTHLY_GRID_REPAIRED:old-unsent",
+              observed_at: afterProtection(-180_000), details: { order_id: "old-unsent",
+                client_order_id: "owned:old-unsent", source: "PROVEN_NEVER_SUBMITTED" } }], error: null };
+          }
           if (filters.event_type === "MONTHLY_PRIORITY_REFRESHED") {
             calls.push("monthly-priority-audit-read"); monthlyEventReads++;
             for (const key of Object.keys(eventScope)) assert.equal(filters[key], eventScope[key]);
@@ -403,6 +443,7 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
   } };
   let tickerReads = 0;
   const dependencies: Record<string, unknown> = {
+    "./live-order-snapshot-race": { isConfirmedFilledSnapshotRace },
     "./ath-ticker-read": { athTickerReadPath, readAthTickerPrice: async () => {
       calls.push("ath-ticker-read"); tickerReads++;
       if (options.tickerDeniedAt === tickerReads) throw new Error("COINOPS_LIVE_ATH_PRICE_TIMEOUT");
@@ -450,7 +491,16 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
     "./live-executor-health": { loadLiveEngineExecutorStatus: async () => {
       calls.push("health"); return { gate: options.healthy === false ? "ATTENTION" : "LIVE_EXECUTOR_PROTECTED" };
     } },
-    "./live-executor-transport": { readLiveExecutorOrder: async (_run: unknown, client: string, exchangeId: unknown) => {
+    "./live-executor-transport": { readLiveExecutorTrades: async (_run: unknown, client: string, exchangeId: string) => {
+      calls.push("protection-fill-read");
+      const order = [protectedBuy, protectedTp].find(row => row.client_order_id === client && row.exchange_order_id === exchangeId)!;
+      assert.ok(order);
+      const quantity = protectedFill!.badFill ? 0.5 : 1;
+      return { order: { orderId: exchangeId, clientOrderId: client, symbol: scope.symbol, side: order.side,
+        status: "FILLED", executedQuantity: 1, cumulativeQuoteQuantity: order.price, price: order.price },
+      trades: [{ id: exchangeId, quantity, quoteQuantity: quantity * order.price, isBuyer: order.side === "BUY",
+        filledAt: afterProtection(order.side === "BUY" ? 4_000 : 7_000) }] };
+    }, readLiveExecutorOrder: async (_run: unknown, client: string, exchangeId: unknown) => {
       if (options.ratePrepared) { calls.push("exact-prepared-order-read"); assert.equal(client, "owned:next-buy-8"); assert.equal(exchangeId, null); }
       return { order: options.rateObserved ? { status: "FILLED" } : null };
     },
@@ -460,8 +510,8 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
         balances: options.unknownBnb ? [] : [{ asset: "BNB", free: options.bnbFree ?? .001 }],
         bnb_quote_price: { symbol: "BNBBRL", price: 6000,
           observedAt: new Date(Date.now() - (options.staleBnb ? 30_001 : 0)).toISOString() },
-        open_orders: options.missingTp ? [] : options.caixetaLayout || options.fullOpenPermission
-          ? orders.filter(order => order.status !== "PREPARED").map(order => ({ id: order.exchange_order_id, side: order.side,
+        open_orders: options.missingTp ? [] : options.caixetaLayout || options.fullOpenPermission || protectedFill
+          ? orders.filter(order => protectedFill ? order.status === "NEW" : order.status !== "PREPARED").map(order => ({ id: order.exchange_order_id, side: order.side,
             clientOrderId: order.client_order_id, status: "NEW", price: order.price,
             executedQuantity: 0, originalQuantity: 1 })) : options.permissionRecovery
           ? [{ id: "tp-a", side: "SELL", clientOrderId: "owned:tp", status: "NEW", price: 650, executedQuantity: 0, originalQuantity: 1 },
@@ -1002,6 +1052,32 @@ test("full engine ASSERT_PROTECTION recovery proves all TPs and settled intents 
   const changed = fixture({ alerts: [[incident], [{ ...incident, details: { ...incident.details, stage: "PROTECT_TP" } }]], fullOpenPermission: true });
   await assert.rejects(changed.run(), /INCIDENT_CHANGED/);
   assert.equal(changed.writes.some(w => w.data.kill_switch === false), false);
+});
+
+test("protection-only settlement after permission failure resumes with zero BUY and a physically complete grid", async () => {
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const incident = { ...known, first_seen_at: at, last_seen_at: at, code: "COINOPS_LIVE_ASSERT_PROTECTION_FAILED",
+    details: { stage: "ASSERT_PROTECTION", root_code: "EXECUTOR_PRODUCTION_PERMISSION_DENIED" } };
+  for (const tpStatus of ["NEW", "FILLED"] as const) {
+    const safe = fixture({ alerts: [[incident]], protectedFill: { at, tpStatus } });
+    assert.equal((await safe.run()).status, "RESUMED");
+    assert.equal(safe.calls.filter(call => call === "protection-fill-read").length, tpStatus === "NEW" ? 2 : 4);
+    for (const call of ["archive-proof", "permission-intent-read", "permission-dispatch-read"])
+      assert.equal(safe.calls.filter(value => value === call).length, 2);
+    assert.ok(safe.writes.every(write => !["robot_v1_live_orders", "robot_v1_live_slots"].includes(write.table)));
+  }
+  for (const change of [{ missingArchive: true }, { badFill: true }, { badAck: true }, { staleReconciliation: true },
+    { ambiguousArchive: true }, { extraBuy: true }]) {
+    const unsafe = fixture({ alerts: [[incident]], protectedFill: { at, ...change } });
+    await assert.rejects(unsafe.run(), /PERMISSION_RECOVERY_UNPROVEN/);
+    assert.ok(unsafe.writes.every(write => write.data.kill_switch !== false && !write.data.resolved_at));
+  }
+  for (const change of [{ permissionLateDecision: true }, { permissionLateDispatch: true }, { missingTp: true },
+    { duplicateSlot: true }, { healthy: false }]) {
+    const unsafe = fixture({ alerts: [[incident]], protectedFill: { at }, ...change });
+    await assert.rejects(unsafe.run());
+    assert.ok(unsafe.writes.every(write => write.data.kill_switch !== false && !write.data.resolved_at));
+  }
 });
 
 test("legacy permission recovery tolerates bounded DB/caller skew without rounding incident CAS timestamps", async () => {

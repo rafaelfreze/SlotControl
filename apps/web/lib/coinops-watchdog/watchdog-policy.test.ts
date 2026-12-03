@@ -60,6 +60,18 @@ test("stale reconciliation is recoverable; unknown errors and gates are not", ()
   assert.equal(check({ run: { ...run, last_error: "EXECUTOR_WRITE_OUTCOME_UNKNOWN" } }).recoverable, false);
   assert.equal(check({ engine: { ...engine, kill_switch: true } }).recoverable, false);
 });
+test("an unproven permission recovery preserves the exact root incident for operational push", () => {
+  const recovery = { ...run, last_error: "COINOPS_LIVE_PERMISSION_RECOVERY_UNPROVEN" };
+  const root: FastAlert = { trading_engine_id: run.trading_engine_id, exchange_account_id: run.exchange_account_id,
+    alert_key: `LIVE_RUN:${run.id}:CRITICAL`, severity: "CRITICAL", code: "COINOPS_LIVE_ASSERT_PROTECTION_FAILED",
+    details: { run_id: run.id, root_code: "EXECUTOR_PRODUCTION_PERMISSION_DENIED", stage: "ASSERT_PROTECTION" } };
+  assert.deepEqual(check({ run: recovery, alerts: [root] }), { state: "BLOCKED", code: root.code, recoverable: false });
+  for (const alerts of [[], [{ ...root, exchange_account_id: "sibling" }], [{ ...root, details: {} }],
+    [root, { ...root, alert_key: `LIVE_RUN:${run.id}:TP` }]])
+    assert.equal(check({ run: recovery, alerts }).code, recovery.last_error);
+  assert.equal(check({ run: { ...run, last_error: "COINOPS_LIVE_SUBMISSION_OUTCOME_UNKNOWN" }, alerts: [root] }).code,
+    "COINOPS_LIVE_SUBMISSION_OUTCOME_UNKNOWN");
+});
 test("account or shard mismatch cannot target another engine's credential", () => {
   assert.deepEqual(check({ shardId: "executor-01" }), {
     state: "BLOCKED", code: "WATCHDOG_OWNERSHIP_MISMATCH", recoverable: false });

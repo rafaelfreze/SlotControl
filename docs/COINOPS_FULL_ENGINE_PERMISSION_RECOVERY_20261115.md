@@ -63,3 +63,32 @@ resume sob lease/CAS, observação, transporte, erros e evidência de permissõe
 typecheck PASS, lint direcionado PASS e build PASS. Warnings preexistentes de
 Supabase no Edge Runtime e CSS vendor não impediram a compilação. Manifesto
 financeiro regenerado e validado; grafo nativo não alterado.
+
+## BUY residente executada durante o bloqueio em 03/12/2026
+
+Em Thyely SOL/USDT, Executor 01, a leitura de permissões falhou em
+`ASSERT_PROTECTION` às 12h00min09s UTC. A permissão Spot estava saudável
+na leitura autenticada posterior. O detalhe upstream da negativa inicial
+não foi preservado. Uma BUY já residente foi executada às 12h10min23s;
+o reconciliador protegeu a posição e conciliou o fill do TP às 14h01min21s.
+As proteções seguiram funcionando enquanto novas entradas estavam bloqueadas.
+O guard anterior recusou a retomada porque não havia BUY residente, havia
+um TP legítimo criado após o incidente e havia uma intenção histórica
+com cancelamento local comprovado, sem ID na Binance.
+
+Para a assinatura exata em `ASSERT_PROTECTION`, a prova alternativa exige
+uma única BUY anterior ao incidente com fill confirmado depois dele e um
+único TP da mesma operação criado pelo reconciliador. O TP pode estar NEW
+com correspondência integral na Binance ou FILLED com fills conciliados
+e revalidados. O cron comprova a identidade, quantidades, valor executado,
+`CREATE_TP` concluída com ACK, ledger íntegro, zero BUY residente e nenhum
+dispatch adicional recente ou pendente. Um cancelamento local antigo sem
+ID só é admitido com zero execução, sem guard de envio e evento original
+`MONTHLY_GRID_REPAIRED / PROVEN_NEVER_SUBMITTED` do mesmo ciclo e ordem.
+A reconciliação precisa ser posterior e fresca. Repetir as provas sob lease
+e usar CAS do alerta antes de liberar o motor. A retomada não envia ordens.
+
+O Watchdog mantém a causa do alerta original quando a única falha nova
+é a recusa dessa prova de recuperação. Assim o filtro de push pode
+confirmar o mesmo incidente bloqueado, sem suprimir um alerta válido.
+Uma falha financeira independente continua tendo precedência.

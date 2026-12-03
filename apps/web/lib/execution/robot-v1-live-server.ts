@@ -2864,28 +2864,107 @@ async function assertLateReconciledFill(service: Service, run: Run, incident: Re
     throw new Error("COINOPS_LIVE_RECOVERY_FILL_EVIDENCE_MISSING");
 }
 
+/** The protection worker may finish an already resident BUY during the hold.
+ * Prove the exact fill and its one TP before using this narrower alternative
+ * to the pre-incident-only permission proof. No proof step mutates an order. */
+async function permissionRecoveryProtection(service: Service, run: Run, incident: ReadRecoveryAlert,
+  orders: Order[]) {
+  if (incident.code !== "COINOPS_LIVE_ASSERT_PROTECTION_FAILED") return undefined;
+  const detected = Math.max(Date.parse(incident.first_seen_at ?? ""), Date.parse(incident.last_seen_at));
+  const cutoff = Math.min(Date.parse(incident.first_seen_at ?? ""), Date.parse(incident.last_seen_at)) - 90_000;
+  const recent = orders.filter(order => Date.parse(order.created_at) >= cutoff);
+  if (!recent.length) return undefined;
+  const fail = () => { throw new Error("COINOPS_LIVE_PERMISSION_RECOVERY_UNPROVEN"); };
+  const reconciled = Date.parse(run.last_reconciled_at ?? "");
+  const tp = recent[0];
+  if (recent.length !== 1 || !Number.isFinite(reconciled) || reconciled <= detected
+    || reconciled > Date.now() || Date.now() - reconciled > 150_000
+    || tp.side !== "SELL" || tp.purpose !== "TP" || !tp.exchange_order_id || !tp.strategy_decision_id
+    || Date.parse(tp.created_at) <= detected || !["NEW", "FILLED"].includes(tp.status)
+    || orders.filter(order => order.slot_id === tp.slot_id && order.operation_sequence === tp.operation_sequence
+      && order.side === "SELL").length !== 1
+    || orders.some(order => order.side === "BUY" && !LIVE_TERMINAL_ORDER_STATUSES.has(order.status))) return fail();
+  const sources = orders.filter(order => order.slot_id === tp.slot_id
+    && order.operation_sequence === tp.operation_sequence && order.side === "BUY" && amount(order.executed_quantity) > 0);
+  const entry = sources[0];
+  if (sources.length !== 1 || entry.purpose !== "ENTRY" || entry.status !== "FILLED" || !entry.trades_reconciled
+    || !entry.exchange_order_id || !(Date.parse(entry.submission_guarded_at ?? "") < cutoff)
+    || amount(tp.requested_quantity) > amount(entry.executed_quantity) - amount(entry.fee_base) + 1e-12) return fail();
+  const fills = async (order: Order) => {
+    const observed = await readLiveExecutorTrades(run, order.client_order_id, order.exchange_order_id!);
+    if (!isConfirmedFilledSnapshotRace(order, run.symbol, observed.order, observed.order, observed.trades)
+      || observed.order!.executedQuantity !== amount(order.executed_quantity)
+      || observed.order!.price !== amount(order.price)
+      || Math.abs(observed.order!.cumulativeQuoteQuantity - amount(order.cumulative_quote)) > 1e-8
+      || observed.trades!.length >= 1000 || new Set(observed.trades!.map(trade => trade.id)).size !== observed.trades!.length
+      || Math.abs(observed.trades!.reduce((sum, trade) => sum + trade.quoteQuantity, 0)
+        - amount(order.cumulative_quote)) > 1e-8) return fail();
+    return observed.trades!;
+  };
+  const entryFills = await fills(entry);
+  if (entryFills.some(trade => !Number.isFinite(Date.parse(trade.filledAt))
+    || Date.parse(trade.filledAt) >= Date.parse(tp.created_at))
+    || !entryFills.some(trade => Date.parse(trade.filledAt) > detected)) return fail();
+  if (tp.status === "FILLED") {
+    const tpFills = await fills(tp);
+    if (tpFills.some(trade => !(Date.parse(trade.filledAt) >= Date.parse(tp.created_at)))) return fail();
+  }
+  const missing = orders.filter(order => !order.exchange_order_id);
+  if (missing.length > 4 || missing.some(order => order.side !== "BUY" || order.status !== "CANCELED"
+    || order.submission_guarded_at !== null || !order.trades_reconciled
+    || amount(order.executed_quantity) !== 0 || amount(order.cumulative_quote) !== 0)) return fail();
+  const neverSent = new Set<string>();
+  if (missing.length) {
+    let query = service.from("robot_v1_live_events").select("event_key,details,observed_at");
+    for (const [key, value] of Object.entries(owned(run))) query = query.eq(key, value);
+    const proof = await query.eq("run_id", run.id).eq("event_type", "MONTHLY_GRID_REPAIRED")
+      .in("event_key", missing.map(order => `MONTHLY_GRID_REPAIRED:${order.id}`))
+      .limit(missing.length + 1).abortSignal(AbortSignal.timeout(5_000));
+    if (proof.error || proof.data?.length !== missing.length) return fail();
+    for (const order of missing) {
+      const event = proof.data.find(item => item.event_key === `MONTHLY_GRID_REPAIRED:${order.id}`);
+      if (!event || !(Date.parse(event.observed_at) < cutoff) || event.details?.order_id !== order.id
+        || event.details?.client_order_id !== order.client_order_id || event.details?.source !== "PROVEN_NEVER_SUBMITTED")
+        return fail();
+      neverSent.add(order.client_order_id);
+    }
+  }
+  return { tp, tpClientId: tp.client_order_id, neverSent };
+}
+
 /** Never infer that a legacy permission denial was transient. Fresh exchange
  * protection and settled pre-incident orders prove only that resuming is safe
  * now. Reject any recent financial intent or unacknowledged dispatch. */
 async function assertSettledPermissionReadRecovery(service: Service, run: Run, incident: ReadRecoveryAlert,
   ledger: Ledger, state: LiveExecutorState) {
+  const protection = await permissionRecoveryProtection(service, run, incident, ledger.orders);
   const cutoff = assertPermissionReadRecoveryOrders(incident, ledger.orders, state.open_orders,
     liveEngineOrderPrefix(run.engine!), { slotCount: configuredEngineSlotCount(run.engine!),
       openSlotNumbers: ledger.slots.filter(slot => slot.entry_state === "OPEN"
-        && amount(slot.position_quantity) >= state.filters.quantityStep).map(slot => slot.slot_number) });
-  const decisions = await service.from("robot_v1_strategy_decisions").select("id")
+        && amount(slot.position_quantity) >= state.filters.quantityStep).map(slot => slot.slot_number) }, protection);
+  const decisions = await service.from("robot_v1_strategy_decisions")
+    .select("decision_id,cycle_id,slot_id,operation_sequence,action_type,result,exchange_ack_at")
     .eq("product_id", run.product_id).eq("tenant_id", run.tenant_id).eq("user_id", run.user_id)
     .eq("operator_id", run.operator_id).eq("exchange_account_id", run.exchange_account_id)
     .eq("trading_engine_id", run.trading_engine_id).eq("environment", "REAL")
     .in("action_type", ["OPEN_INITIAL_MARKET", "OPEN_ENTRY_MARKET", "CREATE_TP", "ARM_NEXT_BUY", "CANCEL_REPLACE_NEXT_BUY"])
     .or(`created_at.gte.${cutoff},dispatched_at.gte.${cutoff},result.neq.COMPLETED,result.is.null`)
-    .limit(1).abortSignal(AbortSignal.timeout(5_000));
+    .limit(protection ? 2 : 1).abortSignal(AbortSignal.timeout(5_000));
   const dispatch = await service.from("account_order_budget_reservations").select("client_order_id")
     .eq("operator_id", run.operator_id).eq("exchange_account_id", run.exchange_account_id)
     .eq("trading_engine_id", run.trading_engine_id).is("acknowledged_at", null).limit(1).abortSignal(AbortSignal.timeout(5_000));
   if (decisions.error || dispatch.error) throw new Error("COINOPS_LIVE_PERMISSION_RECOVERY_PROOF_UNAVAILABLE");
-  if (!Array.isArray(decisions.data) || !Array.isArray(dispatch.data)
-    || decisions.data.length || dispatch.data.length) throw new Error("COINOPS_LIVE_PERMISSION_RECOVERY_UNPROVEN");
+  const recent = decisions.data?.[0];
+  const proved = protection && recent && decisions.data?.length === 1
+    && recent.action_type === "CREATE_TP" && recent.result === "COMPLETED"
+    && recent.decision_id === protection.tp.strategy_decision_id && recent.cycle_id === run.id
+    && recent.slot_id === protection.tp.slot_id && recent.operation_sequence === protection.tp.operation_sequence
+    && Date.parse(String(recent.exchange_ack_at)) >= Date.parse(protection.tp.created_at)
+    && Date.parse(String(recent.exchange_ack_at)) <= Date.now();
+  if (!Array.isArray(decisions.data) || !Array.isArray(dispatch.data) || dispatch.data.length
+    || (protection ? !proved : decisions.data.length !== 0))
+    throw new Error("COINOPS_LIVE_PERMISSION_RECOVERY_UNPROVEN");
+  return protection?.tpClientId;
 }
 
 /** Explicit recovery is not approval of an ambiguous dispatch. A complete
@@ -3151,8 +3230,8 @@ export async function resumeLiveRun(runId: string, userId: string, asset: V1Asse
     // recovered. Unknown fees cannot reopen a gate and immediately flap it.
     // A known shortage may resume safely into the normal fee-balance HOLD.
     if (bnbFeeReadRecovery) liveBnbFeeBalanceCheck(state, run.quote_asset);
-    if (recoveryIncident && isPermissionStateReadRecovery(recoveryIncident.code, recoveryIncident.details))
-      await assertSettledPermissionReadRecovery(service, run, recoveryIncident, ledger, state);
+    const permissionProof = recoveryIncident && isPermissionStateReadRecovery(recoveryIncident.code, recoveryIncident.details)
+      ? await assertSettledPermissionReadRecovery(service, run, recoveryIncident, ledger, state) : undefined;
     if (ledger.orders.some((order) => LIVE_TERMINAL_ORDER_STATUSES.has(order.status)
       && !order.trades_reconciled)
       || ledger.orders.filter((order) => order.side === "BUY"
@@ -3198,7 +3277,8 @@ export async function resumeLiveRun(runId: string, userId: string, asset: V1Asse
       const settledLedger = await runRows(service, run);
       const settledState = await readLiveExecutorState(run);
       await assertAllPositionsProtected(run, settledLedger, settledState);
-      await assertSettledPermissionReadRecovery(service, run, recoveryIncident, settledLedger, settledState);
+      if (await assertSettledPermissionReadRecovery(service, run, recoveryIncident, settledLedger, settledState) !== permissionProof)
+        throw new Error("COINOPS_LIVE_PERMISSION_RECOVERY_UNPROVEN");
     }
     await renewLease(service, run);
     const updated = await service.from("robot_v1_live_preparations")

@@ -408,7 +408,8 @@ type PermissionRecoveryResident = { id: string; clientOrderId: string | null; si
  * a full engine must not require an impossible extra entry to recover. */
 export function assertPermissionReadRecoveryOrders(incident: ReadRecoveryAlert,
   orders: PermissionRecoveryOrder[], observed: PermissionRecoveryResident[], prefix: string,
-  topology?: { slotCount: number; openSlotNumbers: number[] }) {
+  topology?: { slotCount: number; openSlotNumbers: number[] },
+  provenProtection?: { tpClientId: string; neverSent: ReadonlySet<string> }) {
   const first = Date.parse(incident.first_seen_at ?? "");
   const last = Date.parse(incident.last_seen_at);
   // DB default NOW() and the caller's timestamp may invert by milliseconds.
@@ -425,10 +426,16 @@ export function assertPermissionReadRecoveryOrders(incident: ReadRecoveryAlert,
     && topology.slotCount >= MIN_ENGINE_SLOT_COUNT && topology.slotCount <= MAX_ENGINE_SLOT_COUNT
     && hasCompletePhysicalSlotSet(topology.openSlotNumbers, topology.slotCount)
     && residents.filter(order => order.side === "SELL").length === topology.slotCount;
-  if (buys !== 1 && !(buys === 0 && fullyOpen)) return fail();
+  const protectedFill = incident.code === "COINOPS_LIVE_ASSERT_PROTECTION_FAILED" && provenProtection;
+  if (buys !== 1 && !(buys === 0 && (fullyOpen || protectedFill))) return fail();
   for (const order of orders) {
-    if (!order.client_order_id.startsWith(prefix) || !order.exchange_order_id
-      || !Number.isFinite(Date.parse(order.created_at)) || Date.parse(order.created_at) >= cutoff
+    const unsent = protectedFill && protectedFill.neverSent.has(order.client_order_id)
+      && order.status === "CANCELED" && order.side === "BUY" && order.exchange_order_id === null
+      && Number(order.executed_quantity) === 0 && Number(order.cumulative_quote) === 0;
+    const protection = protectedFill && order.client_order_id === protectedFill.tpClientId
+      && order.side === "SELL" && (order.status === "NEW" || order.status === "FILLED");
+    if (!order.client_order_id.startsWith(prefix) || !order.exchange_order_id && !unsent
+      || !Number.isFinite(Date.parse(order.created_at)) || Date.parse(order.created_at) >= cutoff && !protection
       || !["BUY", "SELL"].includes(order.side)
       || !Number.isFinite(Number(order.executed_quantity)) || Number(order.executed_quantity) < 0
       || !Number.isFinite(Number(order.cumulative_quote)) || Number(order.cumulative_quote) < 0
