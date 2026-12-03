@@ -6,9 +6,9 @@ import ts from "typescript";
 import * as qa from "../../vendor/marketing-internal-traffic-1.3.5/internal-traffic.mjs";
 function load(path, mocks, globals = {}) {
  const code = ts.transpileModule(readFileSync(path, "utf8"), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText;
- const module = { exports: {} };
- vm.runInNewContext(code, { module, exports: module.exports, Response, ...globals, require: key => { if (!(key in mocks)) throw Error("Unexpected dependency " + key); return mocks[key]; } });
- return module.exports;
+ const testModule = { exports: {} };
+ vm.runInNewContext(code, { module: testModule, exports: testModule.exports, Response, ...globals, require: key => { if (!(key in mocks)) throw Error("Unexpected dependency " + key); return mocks[key]; } });
+ return testModule.exports;
 }
 test("public CoinOps wrapper suppresses the original counter during QA or explicit preview", () => {
  let internal = false;

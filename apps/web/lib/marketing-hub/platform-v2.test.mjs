@@ -14,9 +14,9 @@ function adapter(){
  '@/vendor/marketing-1.4.18/epoch-server.js':{recordEpochActivity:async(db,tenant,input)=>{writes.push({db,tenant,input});return true;},serveEpochExport:async(request,product,db)=>{exports.push({product,db});return new Response(null,{status:204});},readLocalEpochSnapshot:async()=>{throw Error('unavailable');},mergeEpochEngagement:()=>({})},
  './website-source':{websiteDb:()=>source,websiteProduct:'coinops'}
  };
- const module={exports:{}};const code=ts.transpileModule(readFileSync('lib/marketing-hub/epoch.ts','utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
- vm.runInNewContext(code,{module,exports:module.exports,Response,process:{env:{}},require:key=>{if(!(key in mocks))throw Error('unexpected dependency '+key);return mocks[key];}});
- return {...module.exports,rpcCalls,writes,exports};
+ const testModule={exports:{}};const code=ts.transpileModule(readFileSync('lib/marketing-hub/epoch.ts','utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
+ vm.runInNewContext(code,{module:testModule,exports:testModule.exports,Response,process:{env:{}},require:key=>{if(!(key in mocks))throw Error('unexpected dependency '+key);return mocks[key];}});
+ return {...testModule.exports,rpcCalls,writes,exports};
 }
 test('institutional counter rejects tenant scopes before writing',async()=>{const a=adapter();assert.equal(await a.recordPlatformActivity('00000000-0000-4000-8000-000000000001',{version:2}),false);assert.equal(a.writes.length,0);});
 test('refused consent preserves operational action without attribution or campaign',async()=>{const a=adapter();await a.recordPlatformActivity('platform',{version:2,consent:'declined',channel:'google_ads',campaign:'private-campaign',attributionV1:{secret:'fixture'},organicSocialNetworkV2:'instagram',event:'contact_intent'});const {tenant,input}=a.writes[0];assert.equal(tenant,'platform');assert.equal(input.channel,'other');assert.equal(input.campaign,'');assert.equal(input.event,'contact_intent');assert.equal('attributionV1' in input,false);assert.equal('organicSocialNetworkV2' in input,false);});
