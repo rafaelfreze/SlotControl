@@ -21,3 +21,10 @@ Após resultado incerto, verificar as linhas de `coinops.engine_handoffs`,
 o status dos dois ciclos e o registro nativo antes de tentar de novo.
 Liberar novas estratégias somente pelo fluxo regular de admissão e após
 conferir o saldo efetivo e as ordens antigas sob gestão do proprietário.
+
+Depois da confirmação de que as ordens antigas já saíram da Binance, o
+preview exclui a reserva dos motores desligados do cálculo de saldo para um
+novo motor. A prova combina handoff confirmado, cap e escopo correspondentes,
+ausência de ciclo operacional e ausência de ordens do namespace antigo.
+O inventário completo ainda vincula a confirmação do preview, e o teto nativo
+continua incluindo os registros históricos.

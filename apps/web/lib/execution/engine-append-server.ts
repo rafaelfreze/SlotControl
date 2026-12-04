@@ -12,7 +12,11 @@ import { allocationSnapshotFingerprint, confirmedEngineCapitalExposure, type All
 import { configuredEngineSlotCount } from "./engine-slot-topology.ts";
 type Service = ReturnType<typeof createServiceRoleClient>;
 export type AppendPlanInput = EnginePlanInput & { shardId: string; previewHash?: string };
-type Allocated = { id: string; symbol: string; legacy_compatible: boolean; hard_cap_quote: number | string; executor_shard_id: string };
+type Allocated = { id: string; symbol: string; legacy_compatible: boolean; hard_cap_quote: number | string;
+  executor_shard_id: string; status: string; order_owner_prefix: string | null };
+type ArchivedAllocation = { id: string; trading_engine_id: string; run_id: string; source_shard_id: string;
+  archived_cap: number | string; proof: { contract?: string; client_assumes_management?: boolean;
+    binance_ledger_match?: boolean; source_write_fenced?: boolean; engine_id?: string; run_id?: string } | null };
 const unknown = "COINOPS_ENGINE_APPEND_ALLOCATION_UNKNOWN";
 function sqlPlan(plan: ReturnType<typeof validateEnginePlan>, shardId: string) {
   return { quote: plan.quote, capital: plan.capital, shardId, engines: plan.engines.map((engine) => ({
@@ -23,7 +27,8 @@ export async function allocatedCapital(service: Service, operatorId: string, acc
   quote: string, snapshot: OperatorExchangeSnapshot) {
   const [raw, cap, runs] = await Promise.all([
     completeLedgerRead<Allocated>((start, end) => service.from("trading_engines")
-      .select("id,symbol,legacy_compatible,hard_cap_quote,executor_shard_id").eq("operator_id", operatorId).eq("exchange_account_id", accountId)
+      .select("id,symbol,legacy_compatible,hard_cap_quote,executor_shard_id,status,order_owner_prefix")
+      .eq("operator_id", operatorId).eq("exchange_account_id", accountId)
       .eq("environment", "REAL").eq("quote_asset", quote).order("id").range(start, end), unknown),
     service.from("account_quote_caps").select("hard_cap_quote").eq("operator_id", operatorId)
       .eq("exchange_account_id", accountId).eq("quote_asset", quote).maybeSingle(),
@@ -52,8 +57,34 @@ export async function allocatedCapital(service: Service, operatorId: string, acc
   const free = snapshot.balances.find((balance) => balance.asset === quote)?.free;
   if (free === undefined) throw new Error(unknown);
   const accountCap = Number(cap.data?.hard_cap_quote ?? 0);
-  const exposure = confirmedEngineCapitalExposure(raw, allSlots, allOrders, snapshot);
-  return { inventory, accountCap, free, ...engineAppendAvailableCapital(free, accountCap, inventory, exposure) };
+  // Archived rows still participate in the SQL inventory CAS and native
+  // account ceiling. Release their funding reservation only with a committed
+  // handoff, no operational cycle, and no resident order in the old namespace.
+  const disabled = raw.filter(engine => engine.status === "DISABLED");
+  const handoffs = !disabled.length ? [] : await completeLedgerRead<ArchivedAllocation>((start, end) =>
+    service.from("engine_handoffs").select("id,trading_engine_id,run_id,source_shard_id,archived_cap:before_snapshot->engine->>hard_cap_quote,proof")
+      .eq("operator_id", operatorId).eq("exchange_account_id", accountId).eq("quote_asset", quote)
+      .eq("environment", "REAL").eq("kind", "CLIENT_MANAGED").eq("phase", "COMMITTED")
+      .in("trading_engine_id", disabled.map(engine => engine.id)).order("id").range(start, end), unknown);
+  const released = new Set(disabled.filter(engine => {
+    const matching = handoffs.filter(handoff => handoff.trading_engine_id === engine.id);
+    const handoff = matching[0], proof = handoff?.proof;
+    const prefix = engine.order_owner_prefix;
+    const market = snapshot.markets.find(row => row.symbol === engine.symbol);
+    return matching.length === 1 && proof?.contract === "CONTROLLED_HANDOFF_V1"
+      && proof.binance_ledger_match === true && proof.source_write_fenced === true && proof.client_assumes_management === true
+      && proof.engine_id === engine.id && proof.run_id === handoff.run_id
+      && handoff.source_shard_id === engine.executor_shard_id && Number(handoff.archived_cap) === Number(engine.hard_cap_quote)
+      && !runById.has(handoff.run_id) && !runs.some(run => run.trading_engine_id === engine.id)
+      && typeof prefix === "string" && /^C2-[a-f0-9]{10}-$/.test(prefix)
+      && Array.isArray(market?.open_orders) && market.open_orders.every(order =>
+        typeof order.clientOrderId === "string" && !order.clientOrderId.startsWith(prefix));
+  }).map(engine => engine.id));
+  const reservedInventory = inventory.filter(engine => !released.has(engine.id));
+  const archivedCapital = inventory.filter(engine => released.has(engine.id)).reduce((sum, engine) => sum + engine.cap, 0);
+  const exposure = confirmedEngineCapitalExposure(raw.filter(engine => !released.has(engine.id)), allSlots, allOrders, snapshot);
+  return { inventory, accountCap, free,
+    ...engineAppendAvailableCapital(free, accountCap - archivedCapital, reservedInventory, exposure) };
 }
 
 export async function previewEngineAppend(service: Service, operatorId: string, input: AppendPlanInput,

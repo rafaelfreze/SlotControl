@@ -390,6 +390,10 @@ export function buildAuditReport(input: AuditInput, filters: AuditFilters, exten
   }
   const rules: AuditRow[] = [];
   if (filters.environments.includes("REAL")) rules.push({ effective_from: input.generatedAt, environment: "REAL", asset: null,
+    parameter: "archived_engine_funding", value: "SETTLED_CLIENT_HANDOFF_RELEASES_FUNDING_ONLY", version: 1,
+    evidence_scope: "CURRENT_CODE_CONTRACT", source: "engine_handoffs + trading_engines + account_engine_append_previews",
+    notes: "O orçamento livre exclui a reserva de um motor DISABLED apenas com handoff CLIENT_MANAGED confirmado, natureza e cap exatos, zero ciclo operacional e ausência de ordem residente no namespace antigo na leitura Binance. Os motores históricos e seus caps continuam no inventário CAS e no registro do executor. O novo capital usa o fluxo usual de saldo, capacidade e limites Binance." });
+  if (filters.environments.includes("REAL")) rules.push({ effective_from: input.generatedAt, environment: "REAL", asset: null,
     parameter: "trade_snapshot_read_recovery", value: "ORDER_TRADE_SNAPSHOT_SETTLED_TWICE", version: 1,
     evidence_scope: "CURRENT_CODE_CONTRACT", source: "robot_v1_live_alerts + LIVE_RESUMED/VERIFIED_READ_RECOVERY",
     notes: "O transporte confirma uma vez a mesma ordem quando quantidade e nocional divergem dos fills. Divergência persistente segue o checkpoint de leitura. Retomada exige reconciliação fresca e duas provas consistentes de ownership, TPs, ledger e decisões/reservas concluídas sob lease/CAS. O alerta legado ARM_ENTRY exige uma BUY FILLED exata, um TP posterior residente ou inequivocamente liquidado e creditado na mesma operação, e nenhuma BUY residente. LIVE_RESUMED registra o diagnóstico disponível sem atribuir causa histórica por inferência." });

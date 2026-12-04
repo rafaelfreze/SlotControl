@@ -21,19 +21,25 @@ const input: AppendPlanInput = { accountId: account, requestId: "55555555-5555-4
 type Row = Record<string, any>;
 function fixture(options: { capacity?: string; capacityReason?: "SLOT_WORKLOAD_UNCERTIFIED"; credential?: string; budget?: string; changedWallet?: boolean;
   insufficient?: boolean; registryFailure?: boolean; sqlBudgetFailures?: number; sqlError?: string;
-  previewExpiry?: boolean } = {}) {
+  previewExpiry?: boolean; retired?: boolean; retiredOrder?: boolean } = {}) {
   const calls: Array<{ shard: string; path: string; payload: Row }> = [];
   const events: string[] = [];
   let registryFails = !!options.registryFailure, snapshots = 0, creates = 0, sqlCalls = 0, previewCalls = 0;
   const waits: number[] = [], ids: string[] = [];
   const oldEngine: Row = { id: original, operator_id: operator, exchange_account_id: account,
     environment: "REAL", quote_asset: "BRL", base_asset: "SOL", symbol: "SOLBRL", legacy_compatible: false,
-    hard_cap_quote: 100, executor_shard_id: "executor-02", status: "ACTIVE", config: { immutable: "old" } };
+    hard_cap_quote: 100, executor_shard_id: "executor-02", status: options.retired ? "DISABLED" : "ACTIVE",
+    order_owner_prefix: "C2-0123456789-", config: { immutable: "old" } };
   const before = structuredClone(oldEngine);
   const tables: Record<string, Row[]> = { trading_engines: [oldEngine], account_quote_caps: [{
     operator_id: operator, exchange_account_id: account, quote_asset: "BRL", hard_cap_quote: 100 }],
     robot_v1_live_runs: [], robot_v1_live_slots: [], robot_v1_live_orders: [],
-    account_engine_append_previews: [], account_onboarding_checks: [] };
+    account_engine_append_previews: [], account_onboarding_checks: [], engine_handoffs: options.retired ? [{
+      id: "old-handoff", trading_engine_id: original, run_id: "old-run", source_shard_id: "executor-02", archived_cap: "100",
+      operator_id: operator, exchange_account_id: account, quote_asset: "BRL", environment: "REAL",
+      kind: "CLIENT_MANAGED", phase: "COMMITTED", proof: { contract: "CONTROLLED_HANDOFF_V1", engine_id: original,
+        run_id: "old-run", client_assumes_management: true, source_write_fenced: true, binance_ledger_match: true },
+    }] : [] };
   class Query {
     predicates: Array<(row: Row) => boolean> = []; start = 0; end = Infinity; one = false;
     readonly table: string;
@@ -75,7 +81,11 @@ function fixture(options: { capacity?: string; capacityReason?: "SLOT_WORKLOAD_U
     return { operator_id: operator, exchange_account_id: account, environment: "REAL", quote_asset: "BRL",
       observed_at: now, executor_ip: "203.0.113.3", whitelist_accepted: true, permission: { spotTrading: true, withdrawals: false },
       balances: [{ asset: "BRL", free: options.insufficient ? 199 : 200 + (options.changedWallet && snapshots > 1 ? 1 : 0), locked: 0 }],
-      markets: ["BTC", "SOL"].map(asset => ({ symbol: `${asset}BRL`, price: 100, observed_at: now, open_orders: [],
+      markets: ["BTC", "SOL"].map(asset => ({ symbol: `${asset}BRL`, price: 100, observed_at: now,
+        open_orders: options.retiredOrder && asset === "SOL" ? [{
+          orderId: "123", clientOrderId: "C2-0123456789-old-tp", side: "SELL", status: "NEW",
+          origQty: "1", executedQty: "0", price: "100",
+        }] : [],
         rules: { symbol: `${asset}BRL`, status: "TRADING", baseAsset: asset, quoteAsset: "BRL",
           baseAssetPrecision: 8, quoteAssetPrecision: 8, quoteOrderQtyMarketAllowed: true, orderTypes: ["MARKET", "LIMIT"],
           filters: [{ filterType: "LOT_SIZE", minQty: "0.0001", maxQty: "10000", stepSize: "0.0001" },
@@ -146,6 +156,26 @@ test("confirmation: expired SQL gate rolls back, refreshes complete preview, sam
   assert.deepEqual(f.waits, [5500]); assert.deepEqual(f.tables.trading_engines[0], f.before);
   assert.equal(f.tables.account_quote_caps[0].hard_cap_quote, 200);
   assert.equal(f.events.filter(e => e === "ALL_HOST_POLICY").length, 1);
+});
+test("a settled disabled motor releases funding only, retaining its identity in CAS and the registry ceiling", async () => {
+  const f = fixture({ retired: true });
+  const preview = await f.preview();
+  assert.equal(preview.availableCapital, 200);
+  assert.equal(preview.allocatedCapital, 0);
+  assert.equal(f.tables.account_engine_append_previews[0].expected_account_cap, 100);
+  assert.deepEqual(f.tables.account_engine_append_previews[0].engine_inventory,
+    [{ id: original, cap: 100, shard: "executor-02" }]);
+  await f.provision(preview.previewHash);
+  assert.deepEqual(f.tables.trading_engines[0], f.before);
+  assert.equal(f.tables.account_quote_caps[0].hard_cap_quote, 200);
+  const resident = await fixture({ retired: true, retiredOrder: true }).preview();
+  assert.equal(resident.availableCapital, 100);
+  const unproven = fixture({ retired: true });
+  unproven.tables.engine_handoffs[0].proof.source_write_fenced = false;
+  assert.equal((await unproven.preview()).availableCapital, 100);
+  const mismatched = fixture({ retired: true });
+  mismatched.tables.engine_handoffs[0].archived_cap = "50";
+  assert.equal((await mismatched.preview()).availableCapital, 100);
 });
 test("confirmation: repeated UNKNOWN fails closed; network/uncertain outcome never retries SQL", async () => {
   for (const error of ["P0001", "PGRST003", "08006"]) {
