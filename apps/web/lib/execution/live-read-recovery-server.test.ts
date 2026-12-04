@@ -6,7 +6,8 @@ import ts from "typescript";
 import { verifiedReadRecoveryAlert, isPermissionStateReadRecovery, assertPermissionReadRecoveryOrders,
   operatorRecoveryAlert, isAccountBudgetAlertRecovery, isCapitalAuditReadRecovery, isAuditEventRecovery, isResetAuditReplayRecovery,
   isResetMilestoneReadRecovery, isLedgerTlsReadRecovery, isLedgerOrderJsonReadRecovery, isAthProfileReadRecovery, isAthTickerReadRecovery, isRateLimitReadRecovery, isMonthlyPriorityAuditReplayRecovery,
-  assertAuditEventRecoveryEvidence, READ_RECOVERY_DIAGNOSTIC_KEYS, type ReadRecoveryAlert } from "./live-read-recovery.ts";
+  assertAuditEventRecoveryEvidence, isTradeSnapshotRecovery, isLegacyTradeSnapshotRecovery, legacyTradeSnapshotEntry,
+  READ_RECOVERY_DIAGNOSTIC_KEYS, type ReadRecoveryAlert } from "./live-read-recovery.ts";
 import { readLiveExposure } from "./live-exposure-read.ts";
 import { completeLedgerRead } from "./complete-ledger-read.ts";
 import { boundedLedgerRead, observeLedgerRows, observeLedgerRecord, assertPhysicalLedger } from "./live-ledger-read.ts";
@@ -24,6 +25,36 @@ import { isConfirmedFilledSnapshotRace } from "./live-order-snapshot-race.ts";
 
 const known = { alert_key: "LIVE_RUN:run-a:CRITICAL", code: "COINOPS_LIVE_MONITOR_EXECUTOR_UNHEALTHY",
   first_seen_at: "2026-09-27T00:00:12.000Z", last_seen_at: "2026-09-27T00:00:12.000Z" };
+
+test("trade snapshot recovery resumes only after two unchanged financial observations under lease", async () => {
+  const seen = new Date(Date.now() - 60_000).toISOString();
+  const exact = "COINOPS_LIVE_ORDER_RECONCILIATION_FAILED";
+  const incident = { ...known, code: exact, first_seen_at: seen, last_seen_at: seen,
+    details: { stage: "ARM_ENTRY", root_code: exact } };
+  const base = { alerts: [[incident]], legacyTradeIncidentAt: seen, fullOpenPermission: true };
+  const safe = fixture(base);
+  const before = structuredClone([safe.slots, safe.orders]);
+  assert.equal((await safe.run()).status, "RESUMED");
+  assert.equal(safe.calls.filter(c => c === "trade-settlement-fill").length, 2);
+  assert.equal(safe.calls.filter(c => c === "operator-dispatch-read").length, 2);
+  assert.deepEqual([safe.slots, safe.orders], before);
+  assert.ok(safe.writes.some(w => w.data.event_type === "LIVE_RESUMED"));
+  const sold = fixture({ ...base, settledTradeTp: true });
+  assert.equal((await sold.run()).status, "RESUMED");
+  assert.equal(sold.calls.filter(c => c === "trade-settlement-fill").length, 4);
+  for (const change of [{ missingTp: true }, { operatorPendingDispatch: true },
+    { operatorLatePendingDispatch: true }, { lateTradeSettlementChange: true },
+    { settledTradeTp: true, missingTradeTpCredit: true }]) {
+    const blocked = fixture({ ...base, ...change });
+    await assert.rejects(blocked.run());
+    assert.equal(blocked.writes.some(w => w.data.kill_switch === false), false);
+  }
+  const typed = fixture({ fullOpenPermission: true, alerts: [[{ ...incident, code: "COINOPS_LIVE_EXECUTOR_READ_STALE",
+    details: { stage: "ARM_ENTRY", root_code: "COINOPS_LIVE_TRADE_SNAPSHOT_INCOMPLETE",
+      read_path: "/v1/trades", read_attempts: 2, http_status: 200 } }]] });
+  assert.equal((await typed.run()).status, "RESUMED");
+  assert.equal(typed.calls.filter(c => c === "operator-dispatch-read").length, 2);
+});
 
 test("rate recovery proves the same never-dispatched plan twice, without financial writes or replacing its identity", async () => {
   const when = new Date(Date.now() - 60_000).toISOString();
@@ -109,6 +140,7 @@ test("typed ATH ticker outage resumes automatically only after two fresh GETs, u
 });
 
 function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boolean; missingTp?: boolean;
+  legacyTradeIncidentAt?: string; lateTradeSettlementChange?: boolean; settledTradeTp?: boolean; missingTradeTpCredit?: boolean;
   ratePrepared?: boolean; rateOrderChange?: Record<string, unknown>; rateDecisionChange?: Record<string, unknown>;
   rateLateDecisionChange?: Record<string, unknown>; rateObserved?: boolean;
   casLost?: boolean; lateFill?: boolean; registryDenied?: boolean; missingSlot?: boolean; duplicateSlot?: boolean;
@@ -204,6 +236,22 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
   if (options.fullOpenPermission) for (let index = 1; index < 25; index++) orders.push({ ...orders[0],
     id: `order-tp-${index + 1}`, slot_id: `slot-${index}`, client_order_id: `owned:tp-${index + 1}`,
     exchange_order_id: `tp-${index + 1}` });
+  if (options.legacyTradeIncidentAt) {
+    const incidentTime = Date.parse(options.legacyTradeIncidentAt);
+    Object.assign(orders[0], { purpose: "TP", operation_sequence: 1,
+      strategy_decision_id: "decision-tp", created_at: new Date(incidentTime + 5_000).toISOString() });
+    Object.assign(slots[0], { operation_sequence: 1 });
+    const entry = { ...orders[0], id: "entry", side: "BUY", client_order_id: "owned:entry", exchange_order_id: "123",
+      status: "FILLED", executed_quantity: 1, price: 630, cumulative_quote: 630, trades_reconciled: true,
+      created_at: new Date(incidentTime - 1_000).toISOString() };
+    orders.push(Object.assign(entry, { purpose: "ENTRY", strategy_decision_id: "decision-entry" }));
+    if (options.settledTradeTp) {
+      Object.assign(orders[0], { status: "FILLED", executed_quantity: 1, cumulative_quote: 650, trades_reconciled: true });
+      Object.assign(slots[0], { operation_sequence: 2, entry_state: "PLANNED", entry_origin: "REENTRY",
+        position_quantity: 0, position_committed_brl: 0,
+        last_credited_sell_client_order_id: options.missingTradeTpCredit ? null : "owned:tp" });
+    }
+  }
   const protectedFill = options.protectedFill;
   const afterProtection = (offset: number) => new Date(Date.parse(protectedFill!.at) + offset).toISOString();
   const protectedBuy = { ...orders[0], id: "old-entry", client_order_id: "owned:old-entry",
@@ -238,7 +286,8 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
   let monthlyEventReads = 0;
   const settledProof = options.ratePrepared || options.operatorRecovery || options.budgetMetadataRecovery || options.capitalAuditRecovery || options.athRecovery
     || options.auditEventRecovery || options.alerts?.some(group => group.some(alert =>
-      isLedgerTlsReadRecovery(alert.code, alert.details) || isLedgerOrderJsonReadRecovery(alert.code, alert.details)));
+      isLedgerTlsReadRecovery(alert.code, alert.details) || isLedgerOrderJsonReadRecovery(alert.code, alert.details)
+        || isTradeSnapshotRecovery(alert.code, alert.details)));
   const service = { from(table: string) {
     const filters: Record<string, unknown> = {};
     let mutation: Record<string, unknown> | null = null;
@@ -473,7 +522,8 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
     "./live-read-recovery": { verifiedReadRecoveryAlert, isPermissionStateReadRecovery, assertPermissionReadRecoveryOrders,
       operatorRecoveryAlert, isAccountBudgetAlertRecovery, isCapitalAuditReadRecovery, isAuditEventRecovery, isResetAuditReplayRecovery,
       isResetMilestoneReadRecovery, isLedgerTlsReadRecovery, isLedgerOrderJsonReadRecovery, isAthProfileReadRecovery, isAthTickerReadRecovery, isRateLimitReadRecovery, isMonthlyPriorityAuditReplayRecovery,
-      assertAuditEventRecoveryEvidence, READ_RECOVERY_DIAGNOSTIC_KEYS },
+      assertAuditEventRecoveryEvidence, isTradeSnapshotRecovery, isLegacyTradeSnapshotRecovery, legacyTradeSnapshotEntry,
+      READ_RECOVERY_DIAGNOSTIC_KEYS },
     "../supabase/env": { getSupabaseDataSchema: () => "coinops", getCoinOpsServiceTenantId: () => "tenant" },
     "../supabase/service-role": { createServiceRoleClient: () => service },
     "./operator-context-server": { resolveOperatorEngine: async () => {
@@ -492,6 +542,18 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
       calls.push("health"); return { gate: options.healthy === false ? "ATTENTION" : "LIVE_EXECUTOR_PROTECTED" };
     } },
     "./live-executor-transport": { readLiveExecutorTrades: async (_run: unknown, client: string, exchangeId: string) => {
+      if (options.legacyTradeIncidentAt) {
+        calls.push("trade-settlement-fill");
+        const buy = client === "owned:entry";
+        assert.equal(client, buy ? "owned:entry" : "owned:tp");
+        assert.equal(exchangeId, buy ? "123" : "tp-a");
+        const price = buy ? 630 : 650;
+        const changed = options.lateTradeSettlementChange && calls.filter(c => c === "trade-settlement-fill").length === 2;
+        return { order: { orderId: exchangeId, clientOrderId: client, symbol: scope.symbol, side: buy ? "BUY" : "SELL",
+          status: "FILLED", executedQuantity: 1, cumulativeQuoteQuantity: price, price },
+        trades: [{ id: changed ? "789" : buy ? "456" : "322", quantity: 1, quoteQuantity: price, isBuyer: buy,
+          filledAt: new Date(Date.parse(options.legacyTradeIncidentAt) + (buy ? 0 : 6_000)).toISOString() }] };
+      }
       calls.push("protection-fill-read");
       const order = [protectedBuy, protectedTp].find(row => row.client_order_id === client && row.exchange_order_id === exchangeId)!;
       assert.ok(order);
@@ -511,7 +573,7 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
         bnb_quote_price: { symbol: "BNBBRL", price: 6000,
           observedAt: new Date(Date.now() - (options.staleBnb ? 30_001 : 0)).toISOString() },
         open_orders: options.missingTp ? [] : options.caixetaLayout || options.fullOpenPermission || protectedFill
-          ? orders.filter(order => protectedFill ? order.status === "NEW" : order.status !== "PREPARED").map(order => ({ id: order.exchange_order_id, side: order.side,
+          ? orders.filter(order => protectedFill || options.legacyTradeIncidentAt ? order.status === "NEW" : order.status !== "PREPARED").map(order => ({ id: order.exchange_order_id, side: order.side,
             clientOrderId: order.client_order_id, status: "NEW", price: order.price,
             executedQuantity: 0, originalQuantity: 1 })) : options.permissionRecovery
           ? [{ id: "tp-a", side: "SELL", clientOrderId: "owned:tp", status: "NEW", price: 650, executedQuantity: 0, originalQuantity: 1 },

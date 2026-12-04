@@ -193,8 +193,19 @@ export async function readLiveExecutorOrder(engine: ExecutorEngineScope, clientO
 }
 export async function readLiveExecutorTrades(engine: ExecutorEngineScope, clientOrderId: string,
   orderId: string, fetcher?: typeof fetch, resolver?: ExecutorEngineResolver) {
-  return readWithRetry<{ order: LiveOrder | null; trades: LiveTrade[] | null }>("/v1/trades",
-    (key) => ({ ...executorContext(engine, key, key), clientOrderId, orderId }), engine, fetcher, resolver);
+  for (let attempt = 1; ; attempt++) {
+    const result = await readWithRetry<{ order: LiveOrder | null; trades: LiveTrade[] | null }>("/v1/trades",
+      (key) => ({ ...executorContext(engine, key, key), clientOrderId, orderId }), engine, fetcher, resolver);
+    if (result.order === null) return result;
+    const quality = orderObservationQuality(result, engine, clientOrderId, orderId);
+    if (quality === "COMPLETE") return result;
+    if (quality === "INVALID") throw new Error("COINOPS_LIVE_ORDER_TRADES_RESPONSE_INVALID");
+    // Binance publishes order totals and trades separately. Confirm the same
+    // order once before handing its fills to the financial ledger RPC.
+    if (attempt === 2 || !reserveLiveObservationRetry(engine))
+      throw new LiveReadUnavailable("COINOPS_LIVE_TRADE_SNAPSHOT_INCOMPLETE", "/v1/trades", attempt, 200);
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
 }
 
 /** One fresh engine-scoped read of a coherent order/fill snapshot. Only a
@@ -206,7 +217,7 @@ export async function readLiveExecutorOrderObservation(engine: ExecutorEngineSco
   for (let confirmation = 0; ; confirmation++) {
     const result = await readWithRetry<{ order: LiveOrder | null; trades: LiveTrade[] | null }>("/v1/observe-order",
       (key) => ({ ...executorContext(engine, key, key), clientOrderId, orderId: orderId ?? null }), engine, fetcher, resolver);
-    if (result.order === null ? result.trades !== null : !validOrderObservation(result, engine, clientOrderId, orderId))
+    if (result.order === null ? result.trades !== null : orderObservationQuality(result, engine, clientOrderId, orderId) !== "COMPLETE")
       throw new Error("EXECUTOR_ORDER_OBSERVATION_RESPONSE_INVALID");
     if (result.order || !orderId || confirmation === 2) return result;
     if (!reserveLiveObservationRetry(engine)) return result;
@@ -214,7 +225,7 @@ export async function readLiveExecutorOrderObservation(engine: ExecutorEngineSco
   }
 }
 
-function validOrderObservation(value: { order: LiveOrder | null; trades: LiveTrade[] | null },
+function orderObservationQuality(value: { order: LiveOrder | null; trades: LiveTrade[] | null },
   engine: ExecutorEngineScope, clientOrderId: string, orderId?: string | null) {
   const order = value.order, trades = value.trades;
   if (!order || order.clientOrderId !== clientOrderId || order.symbol !== engine.symbol
@@ -226,22 +237,25 @@ function validOrderObservation(value: { order: LiveOrder | null; trades: LiveTra
     || order.executedQuantity > 0 && order.cumulativeQuoteQuantity <= 0
     || order.status === "NEW" && order.executedQuantity !== 0
     || ["PARTIALLY_FILLED", "FILLED"].includes(order.status) && order.executedQuantity <= 0
-    || !Array.isArray(trades) || trades.length >= 1000) return false;
+    || !Array.isArray(trades) || trades.length >= 1000) return "INVALID";
   const seen = new Set<string>();
   let quantity = 0, quote = 0;
   for (const trade of trades) {
-    if (typeof trade.id !== "string" || !/^\d+$/.test(trade.id) || seen.has(trade.id)
+    if (!trade || typeof trade.id !== "string" || !/^\d+$/.test(trade.id) || seen.has(trade.id)
       || !Number.isFinite(trade.quantity) || trade.quantity <= 0
       || !Number.isFinite(trade.quoteQuantity) || trade.quoteQuantity <= 0
       || !Number.isFinite(trade.commission) || trade.commission < 0
       || typeof trade.commissionAsset !== "string" || !trade.commissionAsset
       || trade.isBuyer !== (order.side === "BUY") || typeof trade.filledAt !== "string"
-      || !Number.isFinite(Date.parse(trade.filledAt))) return false;
+      || !Number.isFinite(Date.parse(trade.filledAt))) return "INVALID";
     seen.add(trade.id); quantity += trade.quantity; quote += trade.quoteQuantity;
   }
-  return Number.isFinite(quantity) && Number.isFinite(quote)
-    && Math.abs(quantity - order.executedQuantity) <= 1e-12
-    && Math.abs(quote - order.cumulativeQuoteQuantity) <= 1e-8;
+  if (!Number.isFinite(quantity) || !Number.isFinite(quote)) return "INVALID";
+  const qtyDelta = quantity - order.executedQuantity;
+  const quoteDelta = quote - order.cumulativeQuoteQuantity;
+  if (Math.abs(qtyDelta) <= 1e-12 && Math.abs(quoteDelta) <= 1e-8) return "COMPLETE";
+  return qtyDelta > 1e-12 && quoteDelta < -1e-8 || qtyDelta < -1e-12 && quoteDelta > 1e-8
+    ? "INVALID" : "INCOMPLETE";
 }
 export async function createLiveExecutorOrder(input: Record<string, unknown> & { clientOrderId: string }, engine: ExecutorEngineScope,
   decisionId: string,

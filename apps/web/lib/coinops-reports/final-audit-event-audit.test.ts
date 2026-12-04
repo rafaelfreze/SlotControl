@@ -12,6 +12,14 @@ const owner = { operator_id: "operator-a", exchange_account_id: "account-a",
 const input = (sources: AuditInput["sources"] = {}): AuditInput => ({ sources,
   incompleteSources: [], warnings: [], generatedAt, scope: { tenantId: "fixture", userId: "fixture" } });
 
+test("REAL audit exports the documented trade snapshot recovery proof and evidence source", () => {
+  const report = buildAuditReport(input(), filters);
+  const rule = report.datasets.rules.find(row => row.parameter === "trade_snapshot_read_recovery");
+  assert.equal(rule?.value, "ORDER_TRADE_SNAPSHOT_SETTLED_TWICE");
+  assert.equal(rule?.source, "robot_v1_live_alerts + LIVE_RESUMED/VERIFIED_READ_RECOVERY");
+  assert.equal(rule?.evidence_scope, "CURRENT_CODE_CONTRACT");
+});
+
 test("v28 declares final-event-only bounded persistence and exact guarded recovery without authorizing finance", () => {
   assert.equal(REPORT_VERSION, 32);
   const report = buildAuditReport(input(), filters);

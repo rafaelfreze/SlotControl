@@ -5,7 +5,39 @@ import { mayRecoverReadOutage, verifiedReadRecoveryAlert, assertPermissionReadRe
   isRegistryStateReadRecovery, isExposureStateReadRecovery, isAccountBudgetAlertRecovery,
   isCapitalAuditReadRecovery, operatorRecoveryAlert, isAuditEventRecovery, isResetAuditReplayRecovery,
   isResetMilestoneReadRecovery, isLedgerTlsReadRecovery, isRateLimitReadRecovery,
-  assertAuditEventRecoveryEvidence, type AuditRecoveryEvent } from "./live-read-recovery.ts";
+  assertAuditEventRecoveryEvidence, isTradeSnapshotRecovery, legacyTradeSnapshotEntry,
+  type AuditRecoveryEvent } from "./live-read-recovery.ts";
+
+test("trade snapshot recovery requires exact read evidence or one confirmed legacy BUY with a later TP", () => {
+  const code = "COINOPS_LIVE_EXECUTOR_READ_STALE";
+  const typed = { stage: "ARM_ENTRY", root_code: "COINOPS_LIVE_TRADE_SNAPSHOT_INCOMPLETE",
+    read_path: "/v1/trades", http_status: 200, read_attempts: 2 };
+  assert.equal(isTradeSnapshotRecovery(code, typed), true);
+  assert.equal(mayRecoverReadOutage("ACTIVE", "OK", code, typed), true);
+  for (const patch of [{ stage: "POST_ORDER" }, { read_path: "/v1/create-order" }, { http_status: 503 },
+    { read_attempts: 3 }, { provider_code: "P0001" }]) {
+    assert.equal(mayRecoverReadOutage("ACTIVE", "OK", code, { ...typed, ...patch }), false);
+  }
+  assert.equal(mayRecoverReadOutage("ACTIVE", "RETRY", code, typed), false);
+  const at = "2026-12-04T08:36:12.542Z";
+  const legacyCode = "COINOPS_LIVE_ORDER_RECONCILIATION_FAILED";
+  const legacy = { alert_key: "LIVE_RUN:run-a:CRITICAL", code: legacyCode, first_seen_at: at, last_seen_at: at,
+    details: { stage: "ARM_ENTRY", root_code: legacyCode } };
+  const entry = { id: "entry", slot_id: "slot-23", operation_sequence: 2, side: "BUY", purpose: "ENTRY",
+    status: "FILLED", created_at: "2026-12-04T08:36:05Z", price: 290715, exchange_order_id: "123",
+    strategy_decision_id: "entry-decision", requested_quantity: .00007, executed_quantity: .00007, trades_reconciled: true };
+  const tp = { ...entry, id: "tp", side: "SELL", purpose: "TP", status: "NEW", created_at: "2026-12-04T08:38:02Z",
+    exchange_order_id: "124", strategy_decision_id: "tp-decision", executed_quantity: 0, trades_reconciled: false };
+  const allSlots = Array.from({ length: 25 }, (_, i) => i + 1);
+  assert.equal(mayRecoverReadOutage("ACTIVE", "OK", legacyCode, legacy.details), true);
+  assert.deepEqual(legacyTradeSnapshotEntry(legacy, [entry, tp], 25, allSlots), { entry, tp });
+  for (const orders of [[entry], [{ ...entry, status: "PARTIALLY_FILLED" }, tp], [entry, { ...tp, operation_sequence: 1 }],
+    [entry, tp, { ...entry, id: "other-buy", status: "NEW" }],
+    [{ ...entry, created_at: "2026-12-04T08:33:00Z" }, tp], [entry, { ...tp, created_at: at }]]) {
+    assert.throws(() => legacyTradeSnapshotEntry(legacy, orders, 25, allSlots), /SETTLEMENT_RECOVERY_UNPROVEN/);
+  }
+  assert.throws(() => legacyTradeSnapshotEntry(legacy, [entry, tp], 25, allSlots.slice(1)), /SETTLEMENT_RECOVERY_UNPROVEN/);
+});
 
 test("rate recovery is exact: legacy ARM needs guarded proof; new evidence must identify a read endpoint", () => {
   const legacy = { stage: "ARM_ENTRY", root_code: "EXECUTOR_BINANCE_RATE_LIMITED" };

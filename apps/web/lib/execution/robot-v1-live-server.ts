@@ -16,6 +16,7 @@ import { verifiedReadRecoveryAlert, operatorRecoveryAlert, isPermissionStateRead
   isResetMilestoneReadRecovery,
   isMonthlyPriorityAuditReplayRecovery,
   isLedgerTlsReadRecovery, isLedgerOrderJsonReadRecovery, isAthProfileReadRecovery, isAthTickerReadRecovery, isRateLimitReadRecovery,
+  isTradeSnapshotRecovery, isLegacyTradeSnapshotRecovery, legacyTradeSnapshotEntry,
   assertAuditEventRecoveryEvidence, READ_RECOVERY_DIAGNOSTIC_KEYS,
   type ReadRecoveryAlert, type AuditRecoveryEvent } from "./live-read-recovery";
 import { resolveAccountBudgetAlert, AccountBudgetAlertResolutionError } from "./live-account-budget-alert";
@@ -2991,6 +2992,56 @@ async function assertSettledOperatorRecovery(service: Service, run: Run, ledger:
     || decisions.data.length || dispatch.data.length) throw new Error("COINOPS_LIVE_OPERATOR_RECOVERY_UNSETTLED");
 }
 
+async function proveTradeSnapshotRecovery(service: Service, run: Run, incident: ReadRecoveryAlert,
+  ledger: Ledger, state: LiveExecutorState) {
+  const fail = () => { throw new Error("COINOPS_LIVE_TRADE_SETTLEMENT_RECOVERY_UNPROVEN"); };
+  const firstSeen = Date.parse(incident.first_seen_at ?? ""), lastSeen = Date.parse(incident.last_seen_at);
+  const reconciled = Date.parse(run.last_reconciled_at ?? ""), observed = Date.parse(state.observed_at);
+  const now = Date.now();
+  if (![firstSeen, lastSeen, reconciled, observed].every(Number.isFinite)
+    || reconciled <= Math.max(firstSeen, lastSeen) || reconciled > now || now - reconciled > 150_000
+    || observed < reconciled || observed > now + 2_000 || now - observed > 30_000) return fail();
+  await assertSettledOperatorRecovery(service, run, ledger);
+
+  let protectedFill = null;
+  if (isLegacyTradeSnapshotRecovery(incident.code, incident.details)) {
+    const { entry, tp } = legacyTradeSnapshotEntry(incident, ledger.orders, configuredEngineSlotCount(run.engine!),
+      ledger.slots.map(slot => slot.slot_number));
+    const slot = ledger.slots.find(item => item.id === entry.slot_id);
+    if (!slot) return fail();
+    const tpClosed = tp.status === "FILLED";
+    const credited = slot.last_credited_sell_client_order_id === tp.client_order_id
+      && amount(slot.position_quantity) < state.filters.quantityStep && amount(slot.position_committed_brl) === 0
+      && (slot.entry_state === "CLOSED" && slot.operation_sequence === tp.operation_sequence
+        || slot.entry_state === "PLANNED" && slot.entry_origin === "REENTRY"
+          && slot.operation_sequence === tp.operation_sequence + 1);
+    if (tpClosed ? !credited : slot.entry_state !== "OPEN" || slot.operation_sequence !== tp.operation_sequence
+      || amount(slot.position_quantity) < state.filters.quantityStep) return fail();
+    const exactFill = async (ledgerOrder: Order, latest: number) => {
+      const { order, trades } = await readLiveExecutorTrades(run, ledgerOrder.client_order_id, ledgerOrder.exchange_order_id!);
+      if (!order || !trades?.length || order.side !== ledgerOrder.side || order.status !== "FILLED"
+        || order.price !== amount(ledgerOrder.price)
+        || Math.abs(order.executedQuantity - amount(ledgerOrder.executed_quantity)) > 1e-12
+        || Math.abs(order.cumulativeQuoteQuantity - amount(ledgerOrder.cumulative_quote)) > 1e-8
+        || trades.some(trade => !Number.isFinite(Date.parse(trade.filledAt))
+          || Date.parse(trade.filledAt) < Date.parse(ledgerOrder.created_at) || Date.parse(trade.filledAt) > latest)) return fail();
+      return trades.map(trade => trade.id).sort();
+    };
+    const buyFills = await exactFill(entry, Math.max(firstSeen, lastSeen));
+    const sellFills = tpClosed ? await exactFill(tp, reconciled) : [];
+    protectedFill = [entry.id, entry.exchange_order_id, buyFills, tp.id, tp.exchange_order_id, sellFills,
+      slot.last_credited_sell_client_order_id];
+  }
+  return JSON.stringify({
+    protectedFill,
+    quantityStep: state.filters.quantityStep,
+    slots: ledger.slots.map(slot => [slot.slot_number, slot.operation_sequence, slot.entry_state, slot.position_quantity]),
+    orders: state.open_orders.filter(order => order.clientOrderId?.startsWith(liveEngineOrderPrefix(run.engine!)))
+      .map(order => [order.id, order.clientOrderId, order.side, order.status, order.price, order.originalQuantity, order.executedQuantity])
+      .sort((a, b) => String(a[1]).localeCompare(String(b[1]))),
+  });
+}
+
 /** The standard settled proof is unchanged for every other recovery. Only a
  * certified pre-dispatch LIMIT may remain pending in this exact GET outage. */
 async function assertRateLimitReadRecovery(service: Service, run: Run, incident: ReadRecoveryAlert) {
@@ -3170,6 +3221,8 @@ export async function resumeLiveRun(runId: string, userId: string, asset: V1Asse
       && isLedgerTlsReadRecovery(recoveryIncident.code, recoveryIncident.details));
     const ledgerOrderJsonReadRecovery = source === "VERIFIED_READ_RECOVERY" && recoveryIncident
       && isLedgerOrderJsonReadRecovery(recoveryIncident.code, recoveryIncident.details);
+    const tradeSnapshotRecovery = source === "VERIFIED_READ_RECOVERY" && recoveryIncident
+      && isTradeSnapshotRecovery(recoveryIncident.code, recoveryIncident.details);
     if (ledgerOrderJsonReadRecovery) {
       const reconciled = Date.parse(run.last_reconciled_at!);
       const after = Math.max(Date.parse(recoveryIncident!.first_seen_at ?? ""), Date.parse(recoveryIncident!.last_seen_at));
@@ -3224,6 +3277,8 @@ export async function resumeLiveRun(runId: string, userId: string, asset: V1Asse
     }
     const state = await readLiveExecutorState(run);
     await assertAllPositionsProtected(run, ledger, state);
+    const tradeProof = tradeSnapshotRecovery
+      ? await proveTradeSnapshotRecovery(service, run, recoveryIncident!, ledger, state) : undefined;
     if (rateLimitRecovery) rateLimitProof = await assertRateLimitReadRecovery(service, run, recoveryIncident!);
     else if (source === "OPERATOR_CONTROL" || protectionRecovery || budgetAlertRecovery || capitalAuditRecovery || ledgerTlsReadRecovery || ledgerOrderJsonReadRecovery || athProfileRecovery || athTickerRecovery)
       await assertSettledOperatorRecovery(service, run, ledger);
@@ -3282,6 +3337,14 @@ export async function resumeLiveRun(runId: string, userId: string, asset: V1Asse
       if (await assertSettledPermissionReadRecovery(service, run, recoveryIncident, settledLedger, settledState) !== permissionProof)
         throw new Error("COINOPS_LIVE_PERMISSION_RECOVERY_UNPROVEN");
     }
+    if (tradeSnapshotRecovery) {
+      const settledLedger = await runRows(service, run), settledState = await readLiveExecutorState(run);
+      await assertAllPositionsProtected(run, settledLedger, settledState);
+      if (await proveTradeSnapshotRecovery(service, run, recoveryIncident!, settledLedger, settledState) !== tradeProof)
+        throw new Error("COINOPS_LIVE_TRADE_SETTLEMENT_RECOVERY_UNPROVEN");
+      await readVerifiedRecoveryIncident(service, run, recoveryIncident);
+      await assertNoPendingStrategyUpdate(service, run);
+    }
     await renewLease(service, run);
     const updated = await service.from("robot_v1_live_preparations")
       .update({ kill_switch: false })
@@ -3327,7 +3390,9 @@ export async function resumeLiveRun(runId: string, userId: string, asset: V1Asse
       throw new Error("COINOPS_LIVE_RECOVERY_INCIDENT_CHANGED");
     await event(service, run, `RESUMED:${new Date().toISOString()}`, "LIVE_RESUMED",
       null, { executor_version: health.health?.version, source,
-        recovered_alert_code: recoveryIncident?.code ?? null });
+        recovered_alert_code: recoveryIncident?.code ?? null,
+        ...(tradeSnapshotRecovery ? { recovery_proof: "ORDER_TRADE_SNAPSHOT_SETTLED_TWICE",
+          recovered_root_code: recoveryIncident?.details?.root_code ?? null } : {}) });
     return { status: "RESUMED", asset, cycle_id: run.id,
       recovered_alert_code: recoveryIncident?.code ?? null,
       recovered_alert_last_seen_at: recoveryIncident?.last_seen_at ?? null };

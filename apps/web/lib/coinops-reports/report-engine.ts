@@ -390,6 +390,10 @@ export function buildAuditReport(input: AuditInput, filters: AuditFilters, exten
   }
   const rules: AuditRow[] = [];
   if (filters.environments.includes("REAL")) rules.push({ effective_from: input.generatedAt, environment: "REAL", asset: null,
+    parameter: "trade_snapshot_read_recovery", value: "ORDER_TRADE_SNAPSHOT_SETTLED_TWICE", version: 1,
+    evidence_scope: "CURRENT_CODE_CONTRACT", source: "robot_v1_live_alerts + LIVE_RESUMED/VERIFIED_READ_RECOVERY",
+    notes: "O transporte confirma uma vez a mesma ordem quando quantidade e nocional divergem dos fills. Divergência persistente segue o checkpoint de leitura. Retomada exige reconciliação fresca e duas provas consistentes de ownership, TPs, ledger e decisões/reservas concluídas sob lease/CAS. O alerta legado ARM_ENTRY exige uma BUY FILLED exata, um TP posterior residente ou inequivocamente liquidado e creditado na mesma operação, e nenhuma BUY residente. LIVE_RESUMED registra o diagnóstico disponível sem atribuir causa histórica por inferência." });
+  if (filters.environments.includes("REAL")) rules.push({ effective_from: input.generatedAt, environment: "REAL", asset: null,
     parameter: "account_budget_hold_settlement", value: "PROTECT_ACK_AND_CAS_BEFORE_ENTRY_PLANNING", version: 1,
     evidence_scope: "CURRENT_CODE_CONTRACT", source: "robot_v1_live_alerts + robot_v1_strategy_decisions + account_order_budget_reservations",
     notes: "Após reconciliação e proteção integral dos TPs, encerrar somente o hold exato já comprovado por ordem própria, decisão COMPLETED e reserva com ACK do mesmo engine/shard, sob lease/CAS, antes de configuração/planejamento de entradas. DEFERRED mantém a espera e não permite planejar BUY; ausência não produz UPDATE vazio. Evita dependência circular entre alerta SELL confirmado e RPC que recusa críticos. Não certifica orçamento Binance atual, não limpa outro incidente nem libera gates; cada novo dispatch exige orçamento fresco. Erro de commit sem prova continua BLOCKED_SAFE e exige investigação; histórico, OPEN/TP, spacing, gain, metas e capital permanecem." });

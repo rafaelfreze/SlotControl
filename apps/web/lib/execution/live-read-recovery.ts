@@ -272,6 +272,55 @@ export function isLedgerOrderJsonReadRecovery(code: string | null, details?: Rea
     && details.root_code === "COINOPS_LIVE_LEDGER_READ_UNAVAILABLE" && details.read_attempts === 2;
 }
 
+/** Legacy generic evidence is only a candidate. Resume must prove that one
+ * exact BUY settled and is protected, never infer the original SQL error. */
+export function isLegacyTradeSnapshotRecovery(code: string | null, details?: ReadRecoveryDetails | null) {
+  return code === "COINOPS_LIVE_ORDER_RECONCILIATION_FAILED" && details?.root_code === code
+    && details.stage === "ARM_ENTRY" && details.read_path === undefined && details.metadata_path === undefined
+    && details.http_status === undefined && details.provider_code === undefined;
+}
+
+export function isTradeSnapshotRecovery(code: string | null, details?: ReadRecoveryDetails | null) {
+  return isLegacyTradeSnapshotRecovery(code, details)
+    || code === "COINOPS_LIVE_EXECUTOR_READ_STALE" && details?.root_code === "COINOPS_LIVE_TRADE_SNAPSHOT_INCOMPLETE"
+      && details.read_path === "/v1/trades" && details.http_status === 200
+      && (details.read_attempts === 1 || details.read_attempts === 2) && details.provider_code === undefined
+      && ["RECONCILE_ORDERS", "PROTECT_TP", "ARM_ENTRY", "ASSERT_NEW_POSITION"].includes(String(details.stage));
+}
+
+type TradeSettlementOrder = { id: string; slot_id: string; operation_sequence: number; side: string;
+  purpose: string; status: string; created_at: string; price: number | string | null;
+  exchange_order_id: string | null; strategy_decision_id: string | null;
+  requested_quantity: number | string | null; executed_quantity: number | string; trades_reconciled: boolean };
+
+/** The old error did not preserve the SQL cause. Admit only the financially
+ * settled shape: one fully executed entry before the report and one subsequent
+ * TP for that operation. The caller proves current slot and exchange state. */
+export function legacyTradeSnapshotEntry<T extends TradeSettlementOrder>(incident: ReadRecoveryAlert,
+  orders: readonly T[], slotCount: number, physicalSlotNumbers: readonly number[]) {
+  const fail = () => { throw new Error("COINOPS_LIVE_TRADE_SETTLEMENT_RECOVERY_UNPROVEN"); };
+  const first = Date.parse(incident.first_seen_at ?? ""), last = Date.parse(incident.last_seen_at);
+  if (!isLegacyTradeSnapshotRecovery(incident.code, incident.details) || !Number.isFinite(first)
+    || !Number.isFinite(last) || Math.abs(first - last) > 1_000
+    || !hasCompletePhysicalSlotSet(physicalSlotNumbers, slotCount)
+    || orders.some(order => order.side === "BUY" && ["PREPARED", "NEW", "PARTIALLY_FILLED"].includes(order.status))) return fail();
+  const recent = orders.filter(order => Date.parse(order.created_at) >= first - 30_000);
+  const entry = recent.find(order => order.side === "BUY"), tp = recent.find(order => order.side === "SELL");
+  if (recent.length !== 2 || !entry || !tp || entry.purpose !== "ENTRY" || entry.status !== "FILLED"
+    || Date.parse(entry.created_at) > first || !(Number(entry.price) > 0)
+    || !entry.exchange_order_id || !entry.strategy_decision_id || !entry.trades_reconciled
+    || !(Number(entry.executed_quantity) > 0)
+    || Number(entry.requested_quantity) !== Number(entry.executed_quantity)
+    || tp.purpose !== "TP" || !["NEW", "FILLED"].includes(tp.status) || Date.parse(tp.created_at) <= Math.max(first, last)
+    || tp.status === "FILLED" && (!tp.trades_reconciled || !(Number(tp.executed_quantity) > 0)
+      || Number(tp.executed_quantity) !== Number(tp.requested_quantity))
+    || !tp.exchange_order_id || !tp.strategy_decision_id || tp.slot_id !== entry.slot_id
+    || tp.operation_sequence !== entry.operation_sequence
+    || orders.filter(order => order.slot_id === entry.slot_id && order.operation_sequence === entry.operation_sequence
+      && (order.side === "SELL" || Number(order.executed_quantity) > 0)).length !== 2) return fail();
+  return { entry, tp };
+}
+
 /** Only a previously blocked ACTIVE run that has just passed its full
  * reconciliation may use the existing guarded resume path automatically. */
 export function mayRecoverReadOutage(status: string, reconciledStatus: string,
@@ -282,10 +331,12 @@ export function mayRecoverReadOutage(status: string, reconciledStatus: string,
     && (details?.root_code !== "COINOPS_LIVE_EVENT_PERSIST_FAILED" || isAuditEventRecovery(alertCode, details))
     && (details?.read_path !== "ledger/reset_recovery_milestone" || isResetMilestoneReadRecovery(alertCode, details))
     && (details?.read_path !== "ledger/ath_profile" || isAthProfileReadRecovery(alertCode, details))
+    && (details?.root_code !== "COINOPS_LIVE_TRADE_SNAPSHOT_INCOMPLETE" || isTradeSnapshotRecovery(alertCode, details))
     && (details?.root_code !== "EXECUTOR_BINANCE_RATE_LIMITED" || isRateLimitReadRecovery(alertCode, details))
     && (!(String(details?.read_path).startsWith("market/ath_ticker/")
       || String(details?.root_code).startsWith("COINOPS_LIVE_ATH_PRICE_")) || isAthTickerReadRecovery(alertCode, details))
     && (provenLedgerRead
+      || isTradeSnapshotRecovery(alertCode, details)
       || isAthTickerReadRecovery(alertCode, details)
       || isRateLimitReadRecovery(alertCode, details)
       || isAthProfileReadRecovery(alertCode, details)

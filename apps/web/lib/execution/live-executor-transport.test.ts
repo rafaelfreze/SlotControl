@@ -30,6 +30,41 @@ const state = { ...engine, environment: "REAL",
   bnb_brl_price: null, open_orders: [], observed_at: "2026-09-24T10:00:00Z",
 };
 
+test("LIVE trades confirms delayed fills by reading the exact order once and never writes", async () => {
+  const target = { shardId: "executor-02", ip: "203.0.113.2", base: "https://203.0.113.2", secret: "x".repeat(32) };
+  const order = { orderId: "123", clientOrderId: "owned-buy", symbol: "BTCBRL", side: "BUY",
+    status: "FILLED", executedQuantity: .00007, cumulativeQuoteQuantity: 20.35005, price: 290715 };
+  const fill = { id: "456", quantity: .00007, quoteQuantity: 20.35005, commission: .0001,
+    commissionAsset: "BNB", isBuyer: true, filledAt: "2026-12-04T08:36:10.702Z" };
+  for (const outcome of ["RECOVERED", "INCOMPLETE", "FOREIGN", "DUPLICATE", "NEW"] as const) {
+    const nonces = new Set<string>();
+    const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
+      assert.equal(new URL(String(url)).pathname, "/v1/trades");
+      nonces.add(new Headers(init?.headers).get("x-coinops-nonce")!);
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.clientOrderId, order.clientOrderId);
+      assert.equal(body.orderId, order.orderId);
+      assert.equal(body.trading_engine_id, engine.trading_engine_id);
+      assert.equal(body.executor_shard_id, target.shardId);
+      const row = outcome === "NEW" ? { ...order, status: "NEW", executedQuantity: 0, cumulativeQuoteQuantity: 0 }
+        : outcome === "FOREIGN" ? { ...order, orderId: "999" } : order;
+      return Response.json({ ...engine, environment: "REAL", executor_shard_id: target.shardId, order: row,
+        trades: outcome === "DUPLICATE" ? [fill, fill] : outcome === "RECOVERED" && nonces.size === 2 ? [fill] : [] });
+    }) as typeof fetch;
+    const observed = transport.readLiveExecutorTrades(engine, order.clientOrderId, order.orderId, fetcher, async () => target);
+    if (outcome === "RECOVERED" || outcome === "NEW") {
+      assert.deepEqual((await observed).trades, outcome === "NEW" ? [] : [fill]);
+    } else if (outcome === "INCOMPLETE") {
+      await assert.rejects(observed, (error: unknown) => error instanceof LiveReadUnavailable
+        && error.code === "COINOPS_LIVE_TRADE_SNAPSHOT_INCOMPLETE" && error.path === "/v1/trades"
+        && error.attempts === 2 && error.httpStatus === 200);
+    } else {
+      await assert.rejects(observed, /COINOPS_LIVE_ORDER_TRADES_RESPONSE_INVALID/);
+    }
+    assert.equal(nonces.size, outcome === "RECOVERED" || outcome === "INCOMPLETE" ? 2 : 1);
+  }
+});
+
 test("pre-POST rate-limit receipt releases only the exact BUY or TP request; a bare error remains ambiguous", async () => {
   const target = { shardId: "executor-02", ip: "203.0.113.2", base: "https://203.0.113.2", secret: "x".repeat(32) };
   for (const side of ["BUY", "SELL"] as const) {
