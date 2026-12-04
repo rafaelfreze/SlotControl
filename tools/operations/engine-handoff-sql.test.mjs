@@ -6,6 +6,8 @@ const require=createRequire(new URL('../testing/account-pause-sql/package.json',
 const {PGlite}=require('@electric-sql/pglite');const db=new PGlite();
 const op='d508bb3e-5a1d-4579-bd7a-de171c118d25',renato='b08b6f73-6fc2-485d-a949-5f77ce651c17',
  samya='8464c3b3-62ac-4a52-b2f1-c4bf4bd6ed36',account='95c95966-b92e-4e22-ac03-32a3f1d0bc1b';
+const thyely='5580c011-6ff1-44bd-b568-85932b424ceb', brl='fa551904-15da-4e17-8259-b0a76e206fac';
+const brlCycle='53d2c2ef-a37f-48ee-8aff-4b3843f73e27';
 const id=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
 const q=s=>"'"+String(s).replaceAll("'","''")+"'";
 const query=async sql=>(await db.query(sql)).rows;
@@ -55,6 +57,7 @@ before(async()=>{
  insert into coinops.account_executor_connections values('${account}','${op}','executor-02','REAL','VALIDATED','{"status":"PASS","executor_ip":"164.90.223.159"}',now());
  insert into coinops.binance_account_identity_bindings values('${account}','${op}','REAL');`);
  await db.exec(readFileSync(new URL('../../supabase/migrations/20261025204059_controlled_engine_handoffs.sql',import.meta.url),'utf8'));
+ await db.exec(readFileSync(new URL('../../supabase/migrations/20261204123631_thyely_brl_client_handoff.sql',import.meta.url),'utf8'));
  await db.exec('create trigger exchange_accounts_primary_shard_immutable before update on coinops.exchange_accounts for each row execute function private.coinops_primary_shard_immutable()');
 });
 after(()=>db.close());
@@ -65,6 +68,33 @@ const proof=h=>({contract:'CONTROLLED_HANDOFF_V1',engine_id:h.trading_engine_id,
 const commit=(h,p=proof(h))=>query(`select coinops.commit_engine_handoff('${h.id}',${q(JSON.stringify(p))}::jsonb) value`);
 const begin=()=>db.exec("begin;select set_config('request.jwt.claim.role','service_role',true)");
 async function denied(operation,pattern){await db.exec('savepoint denied');await assert.rejects(operation,pattern);await db.exec('rollback to savepoint denied');}
+test('Thyely BRL handoff needs both BUY gates and preserves the account, USDT siblings and all positions',async()=>{
+ await begin();try{
+  const sibling=id(51);
+  await db.exec(`insert into coinops.executor_shards values('executor-01',true,'46.101.104.48');
+   insert into coinops.exchange_accounts(id,operator_id,executor_shard_id) values('${thyely}','${op}','executor-01');
+   insert into coinops.trading_engines(id,operator_id,exchange_account_id,executor_shard_id,kill_switch,symbol)
+    values('${brl}','${op}','${thyely}','executor-01',true,'SOLBRL'),('${sibling}','${op}','${thyely}','executor-01',false,'SOLUSDT');
+   insert into coinops.robot_v1_live_runs(id,product_id,tenant_id,user_id,trading_engine_id,operator_id,exchange_account_id,status)
+    values('${brlCycle}','${id(3)}','${id(4)}','${id(5)}','${brl}','${op}','${thyely}','ACTIVE');
+   insert into coinops.robot_v1_live_preparations(trading_engine_id) values('${brl}');
+   insert into coinops.robot_v1_live_slots(run_id,slot_number) select '${brlCycle}',s from generate_series(1,25)s;
+   insert into coinops.robot_v1_live_slot_accounts(trading_engine_id,slot_number) select '${brl}',s from generate_series(1,25)s;
+   insert into coinops.robot_v1_live_orders(run_id) select '${brlCycle}' from generate_series(1,25);`);
+  await denied(()=>prepare(brl,'CLIENT_MANAGED'),/BUSY_OR_UNSAFE/);
+  await denied(()=>prepare(sibling,'CLIENT_MANAGED'),/SCOPE_DENIED/);
+  await db.exec(`update coinops.robot_v1_live_preparations set kill_switch=true where trading_engine_id='${brl}'`);
+  const before=await query(`select * from coinops.robot_v1_live_orders where run_id='${brlCycle}' order by id`);
+  const h=await prepare(brl,'CLIENT_MANAGED');
+  await commit(h);
+  assert.deepEqual(await query(`select status,kill_switch from coinops.exchange_accounts where id='${thyely}'`),
+   [{status:'ACTIVE',kill_switch:false}]);
+  assert.deepEqual(await query(`select status,kill_switch from coinops.trading_engines where id='${sibling}'`),
+   [{status:'ACTIVE',kill_switch:false}]);
+  assert.deepEqual(await query(`select status from coinops.robot_v1_live_runs where id='${brlCycle}'`),[{status:'OFFBOARDED'}]);
+  assert.deepEqual(await query(`select * from coinops.robot_v1_live_orders where run_id='${brlCycle}' order by id`),before);
+ }finally{await db.exec('rollback')}
+});
 test('offboarding is scoped, idempotent and preserves every financial row without fake closure',async()=>{
  await begin();try{
  const before=(await query("select jsonb_agg(to_jsonb(s) order by id) x from coinops.robot_v1_live_slots s"))[0].x;

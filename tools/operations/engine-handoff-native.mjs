@@ -4,11 +4,17 @@
 import * as fs from 'node:fs/promises';
 import {join} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
+export const THYELY_BRL_ACCOUNT='5580c011-6ff1-44bd-b568-85932b424ceb';
+export const THYELY_BRL_ENGINES=Object.freeze({
+ '785ae434-9a8a-4a1d-9418-1d43bd8fa11a':{symbol:'BTCBRL',run:'c9953b67-4482-46bd-8227-96d849e4043f'},
+ 'fa551904-15da-4e17-8259-b0a76e206fac':{symbol:'SOLBRL',run:'53d2c2ef-a37f-48ee-8aff-4b3843f73e27'},
+});
 export const HANDOFF_ENGINES=Object.freeze({
  'b08b6f73-6fc2-485d-a949-5f77ce651c17':'c1a0e4d2-8c8f-421d-8fb4-5ddd26e606c3',
  '755cf77f-a517-4c84-ac4b-6ee041ed1123':'ffd5dceb-5cce-4504-921b-6ec0f9a37df1',
  '8464c3b3-62ac-4a52-b2f1-c4bf4bd6ed36':'95c95966-b92e-4e22-ac03-32a3f1d0bc1b',
- 'b4d30a96-71a3-4e44-a633-13bc419be7e1':'95c95966-b92e-4e22-ac03-32a3f1d0bc1b'});
+ 'b4d30a96-71a3-4e44-a633-13bc419be7e1':'95c95966-b92e-4e22-ac03-32a3f1d0bc1b',
+ ...Object.fromEntries(Object.keys(THYELY_BRL_ENGINES).map(id=>[id,THYELY_BRL_ACCOUNT]))});
 
 export async function fenceRegistry({directory,staticRegistry,expected,mergeDynamicRegistry}) {
  const fail=()=>{throw Error('HANDOFF_NATIVE_SCOPE_OR_SNAPSHOT_CHANGED')};
@@ -45,13 +51,21 @@ export async function fenceRegistry({directory,staticRegistry,expected,mergeDyna
 }
 
 export function nativeProgram(action,params,shard,ip){
+ const thyely=shard==='executor-01';
+ const allowedIp={'executor-01':'46.101.104.48','executor-02':'164.90.223.159','executor-03':'167.71.37.166'}[shard];
  if(!['READ','FENCE','PREPARE','PROMOTE','PROBE','STOP_SOURCE','VALIDATE_CREDENTIAL'].includes(action)
-  ||!['executor-02','executor-03'].includes(shard)||ip!==(shard==='executor-02'?'164.90.223.159':'167.71.37.166'))throw Error('HANDOFF_NATIVE_HOST_DENIED');
+  ||!allowedIp||ip!==allowedIp||thyely&&!['READ','PROBE','FENCE'].includes(action))throw Error('HANDOFF_NATIVE_HOST_DENIED');
+ if(thyely&&(action==='PROBE'&&!Object.hasOwn(THYELY_BRL_ENGINES,params.engine)
+  ||action==='FENCE'&&(!Array.isArray(params.rows)||!params.rows.length
+    ||params.rows.some(row=>row.exchange_account_id!==THYELY_BRL_ACCOUNT
+      ||!Object.hasOwn(THYELY_BRL_ENGINES,row.trading_engine_id)
+      ||THYELY_BRL_ENGINES[row.trading_engine_id].symbol!==row.symbol))))
+  throw Error('HANDOFF_NATIVE_SCOPE_DENIED');
  return `import * as fs from 'node:fs/promises';import {join} from 'node:path';
 import {createHash,createHmac,randomUUID} from 'node:crypto';import {loadEnvFile} from 'node:process';import {execFileSync} from 'node:child_process';
-import {loadExecutorRegistry,loadCombinedRegistry,mergeDynamicRegistry,saveInactiveRegistryAccount,promoteRegistryEngine} from '/opt/coinops/current/apps/live-executor/src/account-registry.mjs';
+import {loadExecutorRegistry,loadCombinedRegistry,mergeDynamicRegistry,saveInactiveRegistryAccount,promoteRegistryEngine} from '/opt/coinops/${thyely?'source':'current'}/apps/live-executor/src/account-registry.mjs';
 loadEnvFile('/etc/coinops/live-executor.env');const env=process.env;
-if(env.COINOPS_EXECUTOR_SHARD_ID!==${JSON.stringify(shard)}||env.LIVE_EXECUTOR_EGRESS_IP!==${JSON.stringify(ip)})throw Error('HANDOFF_NATIVE_HOST_DENIED');
+if((env.COINOPS_EXECUTOR_SHARD_ID||'executor-01')!==${JSON.stringify(shard)}||env.LIVE_EXECUTOR_EGRESS_IP!==${JSON.stringify(ip)})throw Error('HANDOFF_NATIVE_HOST_DENIED');
 const directory=env.COINOPS_EXECUTOR_STATE_DIR,staticRegistry=await loadExecutorRegistry(env.COINOPS_EXECUTOR_REGISTRY_PATH);
 const fail=()=>{throw Error('HANDOFF_NATIVE_REGISTRY_UNPROVEN')};
 const HANDOFF_ENGINES=${JSON.stringify(HANDOFF_ENGINES)};

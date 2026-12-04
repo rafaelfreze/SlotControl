@@ -5,12 +5,12 @@ import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {createCLI,canonicalJSON} from './certify-slot-workload.mjs';
-import {nativeProgram} from './engine-handoff-native.mjs';
+import {createCLI,canonicalJSON,parseCLIJSON} from './certify-slot-workload.mjs';
+import {nativeProgram,THYELY_BRL_ACCOUNT,THYELY_BRL_ENGINES} from './engine-handoff-native.mjs';
 import {accountConnectionProof} from '../../apps/web/lib/execution/account-connection-proof.ts';
 export const CLIENTS=['b08b6f73-6fc2-485d-a949-5f77ce651c17','755cf77f-a517-4c84-ac4b-6ee041ed1123'];
 export const SAMYA=['8464c3b3-62ac-4a52-b2f1-c4bf4bd6ed36','b4d30a96-71a3-4e44-a633-13bc419be7e1'];
-const IP={'executor-02':'164.90.223.159','executor-03':'167.71.37.166'};
+const IP={'executor-01':'46.101.104.48','executor-02':'164.90.223.159','executor-03':'167.71.37.166'};
 const q=v=>"'"+String(v).replaceAll("'","''")+"'";
 export function requestId(engine,kind){const hash=createHash('sha256').update('COINOPS:20261025:'+kind+':'+engine).digest('hex');
  return `${hash.slice(0,8)}-${hash.slice(8,12)}-4${hash.slice(13,16)}-8${hash.slice(17,20)}-${hash.slice(20,32)}`;}
@@ -26,6 +26,24 @@ export function control(){
   windowsHide:true,stdio:['ignore','pipe','pipe']})}catch(e){throw Error(String(e.stderr||'').match(/COINOPS_[A-Z0-9_]+/)?.[0]||'HANDOFF_SQL_UNPROVEN')}};
  const c=createCLI({runner});c.verifyProject();
  return {query:(sql)=>c.query(sql,'evidence'),write:(sql)=>c.query("BEGIN;SET LOCAL lock_timeout='3s';SET LOCAL statement_timeout='20s';SET LOCAL request.jwt.claim.role='service_role';"+sql+';COMMIT;','evidence')};
+}
+function thyelyControl(){
+ const project='otdfpmsegjxpqrzisfmi';
+ const cli=args=>{
+  try{return parseCLIJSON(execFileSync('supabase',['--output-format','json',...args],{
+   encoding:'utf8',timeout:60_000,maxBuffer:16*1024*1024,windowsHide:true,stdio:['ignore','pipe','pipe'],
+   env:{...process.env,DO_NOT_TRACK:'1'}}));}
+  catch(e){throw Error(`${e.stderr||''}\n${e.stdout||''}`.match(/COINOPS_[A-Z0-9_]+/)?.[0]||'HANDOFF_SQL_UNPROVEN');}
+ };
+ const query=(sql,readOnly)=>{
+  const result=cli(['db','query',`--remote=${project}`,readOnly?'--read-only':'--yes',sql]);
+  if(result?.rows?.length!==1||!Object.hasOwn(result.rows[0],'evidence'))throw Error('HANDOFF_SQL_READBACK_REQUIRED');
+  return result.rows[0].evidence;
+ };
+ const confirmed=query(`SELECT EXISTS(SELECT 1 FROM coinops.exchange_accounts
+  WHERE id=${q(THYELY_BRL_ACCOUNT)} AND operator_id='d508bb3e-5a1d-4579-bd7a-de171c118d25' AND status='ACTIVE') AS evidence`,true);
+ if(confirmed!==true)throw Error('HANDOFF_PROJECT_SCOPE_DENIED');
+ return {query:sql=>query(sql,true),write:sql=>query("BEGIN;SET LOCAL lock_timeout='3s';SET LOCAL statement_timeout='20s';SET LOCAL request.jwt.claim.role='service_role';"+sql+';COMMIT;',false)};
 }
 export function proveOrders(h,probe){
  const fail=()=>{throw Error('HANDOFF_BINANCE_LEDGER_UNPROVEN')};
@@ -49,11 +67,18 @@ export function proveOrders(h,probe){
  if(open.length!==tps.length||slots.length!==engine.slot_count||slots.some(s=>s.run_id!==run.id))fail();
  for(const s of open){const tp=tps.filter(o=>o.slot_id===s.id);if(tp.length!==1||Number(tp[0].requested_quantity)<=0
   ||Number(tp[0].requested_quantity)>Number(s.position_quantity)+1e-12)fail();}
+ if(h.exchange_account_id===THYELY_BRL_ACCOUNT){
+  const step=state.filters?.quantityStep;
+  if(!Number.isFinite(step)||step<=0||open.some(slot=>{
+   const tp=tps.find(order=>order.slot_id===slot.id);
+   return tp.operation_sequence!==slot.operation_sequence||Number(slot.position_quantity)-Number(tp.requested_quantity)>=step;
+  }))fail();
+ }
  const buys=resident.filter(o=>o.side==='BUY');if(buys.length>1||h.kind==='CLIENT_MANAGED'&&buys.length)fail();
  return {positions:open.length,tps:tps.length,next_buy:buys.length,orders:resident.map(o=>({client:o.client_order_id,id:o.exchange_order_id}))};
 }
 function prepare(c,engine,kind){return c.write(`SELECT coinops.prepare_engine_handoff('${requestId(engine,kind)}','${engine}','${kind}') AS evidence`);}
-function current(c,id){return c.query(`SELECT to_jsonb(h) AS evidence FROM coinops.engine_handoffs h WHERE id='${id}'`);}
+function current(c,id){return c.query(`SELECT (SELECT to_jsonb(h) FROM coinops.engine_handoffs h WHERE id='${id}') AS evidence`);}
 function commit(c,h,proof){
  try{return c.write(`SELECT coinops.commit_engine_handoff('${h.id}',${q(JSON.stringify(proof))}::jsonb) AS evidence`)}
  catch(error){const observed=current(c,h.id);if(observed.phase==='COMMITTED'&&canonicalJSON(observed.proof)===canonicalJSON(proof))return {status:'COMMITTED',readback:true};throw error;}
@@ -76,6 +101,66 @@ export function offboardClients(c=control()){
   const result=commit(c,h,proof);results.push({engine,...result,...counts});
  }
  return results;
+}
+
+/** Owner assumes the two BRL books. Preserve Binance makers and all financial
+ * rows. Fence only these engines and commit both handoffs together. */
+export function offboardThyelyBrl(c=thyelyControl(),observe=remote){
+ const shard='executor-01', kind='CLIENT_MANAGED';
+ const engines=Object.keys(THYELY_BRL_ENGINES);
+ const requestIds=engines.map(engine=>requestId(engine,kind));
+ const prepared=engines.map((engine,i)=>`coinops.prepare_engine_handoff(${q(requestIds[i])},${q(engine)},${q(kind)})`);
+ const readNative=()=>observe('READ',{},shard);
+ const exactRows=(native,requireFence=false)=>{
+  if(native.pending_claims!==0||engines.some(engine=>native.static_engine_ids.includes(engine)))
+   throw Error('HANDOFF_NATIVE_IDENTITY_UNPROVEN');
+  return engines.map(engine=>{
+   const row=native.engines.find(e=>e.trading_engine_id===engine);
+   if(!row||row.exchange_account_id!==THYELY_BRL_ACCOUNT||row.symbol!==THYELY_BRL_ENGINES[engine].symbol
+     ||requireFence&&(row.status!=='INACTIVE'||row.execution_allowed||!row.kill_switch))
+    throw Error('HANDOFF_NATIVE_IDENTITY_UNPROVEN');
+   return row;
+  });
+ };
+ const source=exactRows(readNative());
+ let handoffs;
+ try{handoffs=c.write(`SELECT jsonb_build_array(${prepared.join(',')}) AS evidence`);}
+ catch(error){
+  handoffs=requestIds.map(id=>current(c,id));
+  if(handoffs.some(h=>!h))throw error;
+ }
+ if(handoffs.every(h=>h.phase==='COMMITTED')){
+  exactRows(readNative(),true);
+  return {status:'ALREADY_OFFBOARDED',engines};
+ }
+ if(handoffs.some((h,i)=>h.phase!=='PREPARED'||h.trading_engine_id!==engines[i]
+  ||h.run_id!==THYELY_BRL_ENGINES[engines[i]].run||h.exchange_account_id!==THYELY_BRL_ACCOUNT||h.source_shard_id!==shard
+  ||source[i].hard_cap_quote!==Number(h.before_snapshot.engine.hard_cap_quote)))
+  throw Error('HANDOFF_PAIR_STATE_UNPROVEN');
+ for(const engine of engines)proveOrders(handoffs.find(h=>h.trading_engine_id===engine),observe('PROBE',{engine},shard));
+ const fence=observe('FENCE',{rows:source},shard);
+ exactRows(readNative(),true);
+ if(!fence.fenced||!/^[a-f0-9]{64}$/.test(fence.other_engines_sha256))throw Error('HANDOFF_NATIVE_FENCE_UNPROVEN');
+ const books=handoffs.map(h=>{
+  const counts=proveOrders(h,observe('PROBE',{engine:h.trading_engine_id},shard));
+  return {h,counts,proof:{contract:'CONTROLLED_HANDOFF_V1',engine_id:h.trading_engine_id,run_id:h.run_id,
+   snapshot_sha256:h.before_sha256,source_shard:shard,source_write_fenced:true,binance_ledger_match:true,
+   pending_claims:0,observed_at:new Date().toISOString(),client_assumes_management:true,
+   other_engines_sha256:fence.other_engines_sha256,positions:counts.positions,tps:counts.tps,next_buy:counts.next_buy}};
+ });
+ const calls=books.map(({h,proof})=>`coinops.commit_engine_handoff(${q(h.id)},${q(JSON.stringify(proof))}::jsonb)`);
+ const preserveAccount=`DO $ownership$ BEGIN
+  PERFORM 1 FROM coinops.trading_engines WHERE exchange_account_id=${q(THYELY_BRL_ACCOUNT)}
+   AND environment='REAL' AND quote_asset='USDT' AND status='ACTIVE' FOR SHARE NOWAIT;
+  IF NOT FOUND THEN RAISE EXCEPTION 'COINOPS_HANDOFF_ACCOUNT_MUST_STAY_ACTIVE'; END IF;
+ END $ownership$`;
+ try{c.write(`${preserveAccount};SELECT jsonb_build_array(${calls.join(',')}) AS evidence`);}
+ catch(error){
+  if(!books.every(({h,proof})=>{const state=current(c,h.id);
+   return state?.phase==='COMMITTED'&&canonicalJSON(state.proof)===canonicalJSON(proof);}))throw error;
+ }
+ return {status:'OFFBOARDED',engines:books.map(({h,proof})=>({engine:h.trading_engine_id,run:h.run_id,
+  handoff:h.id,positions:proof.positions,tps:proof.tps,next_buy:proof.next_buy}))};
 }
 
 export function refreshSamyaConnection(c){
@@ -156,7 +241,10 @@ export async function migrateSamya(c=control(),onProgress=()=>{}){
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
- try{if(process.argv.length!==3||!['--offboard-clients','--migrate-samya'].includes(process.argv[2]))throw Error('HANDOFF_EXPLICIT_ACTION_REQUIRED');
-  console.log(JSON.stringify(process.argv[2]==='--offboard-clients'?offboardClients():await migrateSamya(undefined,p=>console.log(JSON.stringify(p)))));
+ try{if(process.argv.length!==3||!['--offboard-clients','--migrate-samya','--offboard-thyely-brl'].includes(process.argv[2]))throw Error('HANDOFF_EXPLICIT_ACTION_REQUIRED');
+  const action=process.argv[2];
+  const result=action==='--offboard-thyely-brl'?offboardThyelyBrl():action==='--offboard-clients'?offboardClients()
+   :await migrateSamya(undefined,p=>console.log(JSON.stringify(p)));
+  console.log(JSON.stringify(result));
  }catch(e){console.error(/^[A-Z0-9_]+$/.test(e.message)?e.message:'HANDOFF_FAILED_READBACK_REQUIRED');process.exitCode=1;}
 }

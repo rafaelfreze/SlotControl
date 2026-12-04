@@ -37,5 +37,9 @@ test('generated maintenance program parses, uses GET-only probes and cannot copy
  assert.doesNotMatch(p,/\/api\/v3\/order|copyFile|apiSecret|loadCredential/);
  assert.match(p,/staticRegistry\.engines\.length/);
  }
- assert.throws(()=>nativeProgram('READ',{},'executor-01','46.101.104.48'),/HOST_DENIED/);
+ const first=nativeProgram('READ',{},'executor-01','46.101.104.48');
+ assert.match(first,/\/opt\/coinops\/source\//);
+ assert.throws(()=>nativeProgram('STOP_SOURCE',{},'executor-01','46.101.104.48'),/HOST_DENIED/);
+ assert.throws(()=>nativeProgram('PROBE',{engine},'executor-01','46.101.104.48'),/SCOPE_DENIED/);
+ assert.throws(()=>nativeProgram('FENCE',{rows:[row]},'executor-01','46.101.104.48'),/SCOPE_DENIED/);
 });
