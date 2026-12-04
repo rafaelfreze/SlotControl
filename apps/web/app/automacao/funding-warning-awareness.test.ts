@@ -58,6 +58,6 @@ test("local preference stores no amount or payload and failed storage cannot sil
   assert.doesNotMatch(source, /fetch\(|resolved_at|createServiceRoleClient|kill_switch|sendPush/);
   const premium = readFileSync(new URL("./premium-automation.tsx", import.meta.url), "utf8");
   assert.match(premium, /fundingOnlyBannerAcknowledged\(item, acknowledgedFunding\)/);
-  assert.match(premium, /Aviso conhecido/);
-  assert.match(premium, /ledger, notificações e operação continuam sem alterações/);
+  assert.match(premium, /Aviso reconhecido neste navegador/);
+  assert.match(premium, /Reexibir aviso no início/);
 });

@@ -389,10 +389,14 @@ export function PremiumAutomation({ view, data: initialData, userLabel, strategy
     ?? Object.fromEntries(liveStatusAssets.map((item) => [item.engineId, data])));
   const liveAssets = useMemo(() => selectPremiumEngines(renderedEngines, "REAL", selection), [renderedEngines, selection]);
   const liveConfigured = liveAssets.some((entry) => ["ACTIVE", "PAUSED", "PREPARING"].includes(entry.status));
+  const acknowledgedFunding = new Set(fundingAwareness);
+  const hidesKnownFunding = (item: PremiumEngine) => allAccounts && item.environment === "REAL"
+    && fundingOnlyBannerAcknowledged(item, acknowledgedFunding);
+  const displayHealthy = (item: PremiumEngine) => item.health.healthy || hidesKnownFunding(item);
   // The server intentionally streams the ledger before the executor observations.
   // That short, initial gap is unknown/loading, not an operational incident.
   const initialHealthLoading = Boolean(initialData.deferredHealth && healthPending && healthClock === 0);
-  const liveActive = liveConfigured && liveAssets.every((item) => item.engineStatus === "ACTIVE" && item.health.healthy && !item.killSwitch && item.cap !== null && item.exposure !== null && item.exposure <= item.cap);
+  const liveActive = liveConfigured && liveAssets.every((item) => item.engineStatus === "ACTIVE" && displayHealthy(item) && !item.killSwitch && item.cap !== null && item.exposure !== null && item.exposure <= item.cap);
   const homePausedOnly = allAccounts && environment === "REAL" && assets.length === 0 && hiddenHomeAccounts.size > 0;
   const selectedProtectedPause = environment === "REAL" && !allAccounts && assets.length > 0
     && assets.every((item) => item.entryPauseProtected === true);
@@ -400,7 +404,7 @@ export function PremiumAutomation({ view, data: initialData, userLabel, strategy
     ? initialHealthLoading ? "LIVE · ATUALIZANDO" : homePausedOnly || selectedProtectedPause ? "COMPRAS PAUSADAS" : liveActive ? "LIVE" : liveConfigured ? "LIVE · ATENÇÃO" : "EM PREPARAÇÃO"
     : "REAL · VER NO PAINEL";
   const globalOverCap = environment === "REAL" && groups.some((group) => { const exposure = premiumNativeTotal(group.engines, "exposure"), cap = groupAmount(group, "cap"); return exposure !== null && cap !== null && exposure > cap; });
-  const healthy = homePausedOnly || assets.length > 0 && assets.every((item) => item.health.healthy) && !globalOverCap;
+  const healthy = homePausedOnly || assets.length > 0 && assets.every(displayHealthy) && !globalOverCap;
   const showOperationalSummary = allAccounts || !initialHealthLoading && (!healthy
     || environment === "REAL" && (!liveStatus.online || !liveStatus.binanceConnected));
   const paused = homePausedOnly || assets.length > 0 && (environment !== "REAL"
@@ -414,16 +418,7 @@ export function PremiumAutomation({ view, data: initialData, userLabel, strategy
     (slot) => ({ physicalSlotNumber: slot.number, entryState: slot.state })).map((slot) => ({ model: item, slot })));
   const orders = assets.flatMap((item) => item.orders.map((order) => ({ ...order, asset: item.asset, engineId: item.engineId, account: item.accountDisplayName, symbol: item.symbol, currency: item.currency })));
   const alerts = assets.flatMap((item) => item.alerts.map((alert) => ({ asset: item.asset, engineId: item.engineId, account: item.accountDisplayName, symbol: item.symbol, alert })));
-  const acknowledgedFunding = new Set(fundingAwareness);
-  const fundingFingerprints = (item: PremiumEngine) => item.alerts.map((alert) => fundingWarningFingerprint(item.engineId, alert))
-    .filter((value): value is string => value !== null);
-  const acknowledgedFundingAccounts = [...new Set(assets.map((item) => item.accountId))].map((accountId) => {
-    const accountEngines = assets.filter((item) => item.accountId === accountId);
-    const fingerprints = accountEngines.flatMap(fundingFingerprints).filter((value) => acknowledgedFunding.has(value));
-    return { accountId, accountName: accountEngines[0].accountDisplayName, fingerprints };
-  }).filter((account) => account.fingerprints.length > 0);
-  const visibleAttentionAssets = assets.filter((item) => !item.health.healthy
-    && !fundingOnlyBannerAcknowledged(item, acknowledgedFunding));
+  const visibleAttentionAssets = assets.filter((item) => !displayHealthy(item));
   const changeFundingAwareness = (fingerprints: string[], acknowledge: boolean) => {
     try {
       setFundingAwareness(updateFundingWarningAwareness(window.localStorage, fingerprints, acknowledge));
@@ -468,29 +463,30 @@ const overviewEvents = overview.flatMap(({ env, assets: group }) => group.flatMa
         selectedAccountId={selection.accountId} accountName={accounts.find((account) => account.id === selection.accountId)?.displayName ?? "Conta"}
         engines={engines.filter((engine) => engine.environment === "REAL" && engine.accountId === selection.accountId)}
         preference={data.operator.accountHomePreferences?.find((preference) => preference.accountId === selection.accountId)} /> : null}
-      {!initialHealthLoading && !healthy && !paused && (globalOverCap || visibleAttentionAssets.length > 0) ? <div className="px-alert-banner" role="status">{globalOverCap ? <p><strong>LIMITE GLOBAL EXCEDIDO</strong>Verifique a reconciliação e os limites autorizados.</p> : null}{visibleAttentionAssets.map((item) => <p key={item.engineId}><strong>{item.accountDisplayName} · {item.symbol} · {item.health.label}</strong> {item.health.reason}{item.alerts.some((alert) => fundingAlert(alert.code)) ? <button type="button" className="px-button" onClick={() => {
+      {!initialHealthLoading && !healthy && !paused && (globalOverCap || visibleAttentionAssets.length > 0) ? <div className="px-alert-banner" role="status">{globalOverCap ? <p><strong>LIMITE GLOBAL EXCEDIDO</strong>Verifique a reconciliação e os limites autorizados.</p> : null}{visibleAttentionAssets.map((item) => {
+        const fingerprints = item.alerts.map((alert) => fundingWarningFingerprint(item.engineId, alert))
+          .filter((value): value is string => value !== null);
+        const known = fingerprints.filter((fingerprint) => acknowledgedFunding.has(fingerprint));
+        const unseen = fingerprints.filter((fingerprint) => !acknowledgedFunding.has(fingerprint));
+        return <p key={item.engineId}><strong>{item.accountDisplayName} · {item.symbol} · {item.health.label}</strong> {item.health.reason}{item.alerts.some((alert) => fundingAlert(alert.code)) ? <button type="button" className="px-button" onClick={() => {
         if (selection.accountId !== item.accountId) changeSelection({ accountId: item.accountId, symbol: "ALL" });
         else if (Date.now() >= fundingRefreshAvailableAt && !fundingLoading) setFundingRefresh((current) => current + 1);
         requestAnimationFrame(() => document.querySelector('[data-testid="account-funding-card"]')?.scrollIntoView({ block: "center" }));
-      }}>Verificar saldo completo · {item.accountDisplayName}</button> : null}{fundingFingerprints(item).some((value) => !acknowledgedFunding.has(value))
+      }}>Verificar saldo completo · {item.accountDisplayName}</button> : null}{unseen.length > 0
         ? <span className="px-funding-warning-actions"><button type="button" className="px-button"
           aria-label={`Já avisei a pessoa · ocultar aviso · ${item.accountDisplayName} · ${item.symbol}`}
-          onClick={() => changeFundingAwareness(fundingFingerprints(item), true)}>Já avisei a pessoa · ocultar aviso</button>
-          <small>Preferência somente deste navegador/dispositivo. Alerta, saúde real e proteções continuam ativos.</small></span> : null}</p>)}</div> : null}
-      {acknowledgedFundingAccounts.length ? <section className="px-funding-awareness" aria-label="Avisos de saldo conhecidos" role="status">
-        {acknowledgedFundingAccounts.map((account) => <div className="px-funding-awareness-row" key={account.accountId}>
-          <span><strong>{account.accountName} · Aviso conhecido</strong><small>{account.fingerprints.length} aviso(s) de saldo ou taxa oculto(s)</small></span>
-          <button type="button" className="px-button" onClick={() => changeFundingAwareness(account.fingerprints, false)}
-            aria-label={`Reexibir avisos de saldo · ${account.accountName}`}>Reexibir avisos de saldo</button></div>)}
-        <small>Somente neste navegador. O ledger, notificações e operação continuam sem alterações.</small>
-      </section> : null}
+          onClick={() => changeFundingAwareness(unseen, true)}>Já avisei a pessoa · ocultar no início</button>
+          <small>Preferência deste navegador.</small></span> : null}{!allAccounts && known.length > 0
+          ? <span className="px-funding-warning-actions"><small>Aviso reconhecido neste navegador.</small><button type="button"
+            className="px-button" onClick={() => changeFundingAwareness(known, false)}>Reexibir aviso no início</button></span> : null}</p>;
+      })}</div> : null}
       {fundingAwarenessError ? <p className="px-funding-awareness-error" role="alert">Não foi possível alterar a preferência. A exibição anterior foi preservada.</p> : null}
       {data.operator && allAccounts ? <section className="px-account-list-section" aria-label="Contas do operador"><div className="px-section-heading"><h2>Contas</h2><small>{rankedAccounts.length} cadastradas · maiores exposições primeiro</small></div><div className="px-account-grid px-account-grid--list">{rankedAccounts.slice(0, accountLimit).map(({ account, accountEngines }) => {
         const native = premiumNativeGroups(accountEngines);
-        const operational = accountEngines.length > 0 && !account.killSwitch && accountEngines.every((item) => item.health.healthy && !item.killSwitch);
+        const operational = accountEngines.length > 0 && !account.killSwitch && accountEngines.every((item) => displayHealthy(item) && !item.killSwitch);
         return <button type="button" className="px-panel px-account-card" key={account.id} onClick={() => changeSelection({ accountId: account.id, symbol: "ALL" })}>
           <header><strong>{account.displayName}</strong><span className={`px-badge ${!initialHealthLoading && !operational ? "px-badge--warning" : ""}`}>{initialHealthLoading ? "ATUALIZANDO" : operational ? "OPERACIONAL" : "ACOMPANHAR"}</span></header>
-          <span className="px-account-counts"><span>Motor{accountEngines.filter((item) => item.engineStatus === "ACTIVE").length === 1 ? "" : "es"} <b>{accountEngines.filter((item) => item.engineStatus === "ACTIVE").length}</b></span><span>Ganhos <b>{accountEngines.reduce((sum, item) => sum + (item.gains ?? 0), 0)}</b></span><span>Alertas <b>{accountEngines.reduce((sum, item) => sum + item.activeIssueCount, 0)}</b></span></span>
+          <span className="px-account-counts"><span>Motor{accountEngines.filter((item) => item.engineStatus === "ACTIVE").length === 1 ? "" : "es"} <b>{accountEngines.filter((item) => item.engineStatus === "ACTIVE").length}</b></span><span>Ganhos <b>{accountEngines.reduce((sum, item) => sum + (item.gains ?? 0), 0)}</b></span><span>Alertas <b>{accountEngines.reduce((sum, item) => sum + (hidesKnownFunding(item) ? 0 : item.activeIssueCount), 0)}</b></span></span>
           {native.map((group) => <span className="px-account-currency" key={group.currency}><b>{group.currency}</b><span>Exposição <strong>{money(premiumNativeTotal(group.engines, "exposure"), group.currency)}</strong></span><span>P&L <strong>{money(premiumNativeTotal(group.engines, "realizedPnl"), group.currency)}</strong></span></span>)}
           <span className="px-caption">Abrir conta →</span>
         </button>;

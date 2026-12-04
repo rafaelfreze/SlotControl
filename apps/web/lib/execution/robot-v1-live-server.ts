@@ -1045,19 +1045,21 @@ async function finalizeMarketEntryReferences(service:Service,run:Run,ledger:Ledg
 }
 
 async function creditClosedSlots(service: Service, run: Run, ledger: Ledger,
-  state: { filters: Pick<LiveExecutorState["filters"], "quantityStep"> }, yieldAfterCompletedSlot?: () => Promise<boolean>) {
+  readQuantityStep: () => Promise<number>, yieldAfterCompletedSlot?: () => Promise<boolean>) {
+  let quantityStep: number | undefined;
   for (const slot of ledger.slots.filter((item) => item.entry_state === "OPEN")) {
     const orders = operationOrders(ledger.orders, slot);
     const tp = orders.find((item) => item.side === "SELL" && item.status === "FILLED"
       && item.trades_reconciled && item.client_order_id !== slot.last_credited_sell_client_order_id);
     if (!tp) continue;
     if (orders.some((item) => LIVE_ACTIVE_ORDER_STATUSES.has(item.status))) continue;
-    if (amount(slot.position_quantity) >= state.filters.quantityStep) continue;
+    quantityStep ??= await readQuantityStep();
+    if (amount(slot.position_quantity) >= quantityStep) continue;
     await renewLease(service, run);
     const result = await service.rpc("credit_robot_v1_live_closed_slot", {
       p_run_id: run.id, p_slot_id: slot.id, p_operation_sequence: slot.operation_sequence,
       p_tp_client_order_id: tp.client_order_id,
-      p_quantity_step: state.filters.quantityStep, p_lease_owner: run.lease_owner,
+      p_quantity_step: quantityStep, p_lease_owner: run.lease_owner,
     });
     const account = (Array.isArray(result.data) ? result.data[0] : result.data) as Account | null;
     if (result.error || !account || account.slot_number !== slot.slot_number)
@@ -2238,11 +2240,11 @@ async function advanceLiveRunOnce(runId: string, source: string): Promise<LiveAd
     // settled fill before yielding; ambiguity still fails closed.
     if (await yieldForProgress("CREDIT_SLOTS", concentratedSettlement || entryProtectedThisPass))
       return { status: "RETRY", code: "COINOPS_LIVE_RECONCILIATION_PROGRESS" };
-    // Credit consumes only the just-observed quantity step to classify the
-    // already-settled residual. It cannot authorize an order. Keep the legacy
-    // read unchanged; every subsequent entry/protection write still reads fresh.
-    if (!feeValuation) state = await readLiveExecutorState(run);
-    if (await creditClosedSlots(service, run, ledger, state, () => yieldForProgress("CREDIT_SLOTS")))
+    // Read legacy25 filters only when a settled TP could be credited. The
+    // first candidate still requires a fresh read, before any credit write.
+    if (await creditClosedSlots(service, run, ledger,
+      async () => (feeValuation ? state : await readLiveExecutorState(run)).filters.quantityStep,
+      () => yieldForProgress("CREDIT_SLOTS")))
       return { status: "RETRY", code: "COINOPS_LIVE_RECONCILIATION_PROGRESS" };
     const refreshed = await runRows(service, run);
     if (run.status === "PAUSED") {

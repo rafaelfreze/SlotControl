@@ -126,7 +126,7 @@ function fixture(error:Error, oldFirstSeen?:string, engineId="engine-a", registr
     runRows=async()=>({slots:metadata?.reset?Array.from({length:metadata.reset.currentOpen??5},()=>({position_quantity:1})):[],orders:metadata?[fixtureOrder]:[],accounts:[]}); assertLiveResidentPrices=()=>{};
     if (metadata) {
       reconcileOrder=async()=>{effects.reconcileOrder++;};
-      ensureTakeProfits=async()=>{effects.protect++;}; creditClosedSlots=async()=>{};
+      ensureTakeProfits=async()=>{effects.protect++;};
       recycleClosedSlots=async()=>{}; assertAllPositionsProtected=async()=>{if(metadata.protectionFailure)throw Error("COINOPS_LIVE_TP_UNPROTECTED");};
       applyPendingStrategyUpdate=async()=>{}; configUpdatePending=async()=>false;
       hydrateRetainedGridContexts=async()=>{};
@@ -143,6 +143,7 @@ function fixture(error:Error, oldFirstSeen?:string, engineId="engine-a", registr
 test("a priority stale hold completes protected reconciliation without closing entry gates", async () => {
   const f = fixture(new Error("unused"), undefined, "engine-a", false, { next: "PRIORITY_WATCHDOG_STALE_HOLD" });
   assert.deepEqual(await f.execute(), { status: "OK", next: "PRIORITY_WATCHDOG_STALE_HOLD" });
+  assert.equal(f.effects.snapshot, 4, "a settled pass with no gain to credit needs no credit-specific exchange snapshot");
   assert.equal(f.effects.protect, 1);
   assert.equal(f.effects.arm, 1);
   const event = f.writes.find(write => write.data.event_type === "RECONCILED");

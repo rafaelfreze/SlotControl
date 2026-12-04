@@ -1475,7 +1475,7 @@ test("saldo completo expirado não copia um valor como confirmação atual", asy
   await noSideEffects(page, audit);
 });
 
-for (const width of [390, 1440]) test(`aviso de saldo ciente fica compacto sem liberar operação em ${width}px`, async ({ page }, testInfo) => {
+for (const width of [390, 1440]) test(`aviso de saldo reconhecido aparece somente na conta em ${width}px`, async ({ page }, testInfo) => {
   const data = automationOperatorFixture();
   const affected = data.operator!.engines.find((engine) => engine.accountId === ACCOUNT_A && engine.symbol === "SOLBRL")!;
   const bnbHold = width === 390;
@@ -1491,20 +1491,23 @@ for (const width of [390, 1440]) test(`aviso de saldo ciente fica compacto sem l
   await expect(ack).toBeVisible();
   await ack.click();
   await expect(page.locator(".px-alert-banner")).toHaveCount(0);
-  await expect(page.getByRole("status", { name: "Avisos de saldo conhecidos" })).toContainText("Aviso conhecido");
-  await expect(page.getByRole("status", { name: "Avisos de saldo conhecidos" })).toContainText("1 aviso(s) de saldo ou taxa oculto(s)");
-  await expect(page.locator(".px-live")).toContainText("ATENÇÃO");
-  await expect(page.locator(".px-account-card .px-badge")).toHaveText("ACOMPANHAR");
-  await page.getByRole("button", { name: "Reexibir avisos de saldo · Rafael Demo", exact: true }).click();
-  await expect(ack).toBeVisible();
-  await ack.click();
+  await expect(page.getByText("Aviso conhecido", { exact: true })).toHaveCount(0);
+  await expect(page.locator(".px-live")).not.toContainText("ATENÇÃO");
+  await expect(page.locator(".px-account-card .px-badge")).toHaveText("OPERACIONAL");
+  await page.locator(".px-account-card").click();
+  await expect(page.locator(".px-alert-banner")).toContainText(affected.health.label);
+  await expect(page.getByText("Aviso reconhecido neste navegador.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Reexibir aviso no início", exact: true })).toBeVisible();
   await screenshot(page, testInfo, `funding-awareness-${width}`);
   expect((await geometry(page)).overflow).toBe(0);
   await noSideEffects(page, audit);
-  // Same browser reload preserves only this incarnation. A new timestamp must reappear.
   const same = await mount(page, "live", width, 900, data, null, null, null, null, { balances: [], funding: [], unavailable: 1 });
   await expect(page.locator(".px-alert-banner")).toHaveCount(0);
-  affected.alerts[0].at = "2026-09-24T12:01:00.000Z";
+  await page.locator(".px-account-card").click();
+  await page.getByRole("button", { name: "Reexibir aviso no início", exact: true }).click();
+  await expect(ack).toBeVisible();
+  await ack.click();
+  affected.alerts[0].at = new Date(Date.parse(AUTOMATION_FIXTURE_NOW) + 60_000).toISOString();
   const next = await mount(page, "live", width, 900, data, null, null, null, null, { balances: [], funding: [], unavailable: 1 });
   await expect(ack).toBeVisible();
   await noSideEffects(page, same); await noSideEffects(page, next);

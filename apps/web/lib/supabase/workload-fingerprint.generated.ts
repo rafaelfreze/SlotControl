@@ -3,5 +3,5 @@
 import "server-only";
 
 export const WORKLOAD_CODE_CONTRACT = "COINOPS_FINANCIAL_WORKLOAD_V1" as const;
-export const WORKLOAD_CODE_SHA256 = "e01ed96c5b86d971570562dc6bd891e5c9f05700eedde95aea3f7401100db51d";
+export const WORKLOAD_CODE_SHA256 = "5aef0bd784610cdcf37a90b745ea32d36dd88ffe34d7e8f67d4c87b42b95b440";
 export const WORKLOAD_CODE_FILE_COUNT = 119;
