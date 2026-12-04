@@ -60,7 +60,8 @@ function fixture() {
       } };
     return chain;
   } };
-  const resolve = (next = "HIGHEST_PRIORITY_BUY_ALREADY_RESIDENT", options = { renewLease: async () => { renewals++; } }) =>
+  const resolve = (next = "HIGHEST_PRIORITY_BUY_ALREADY_RESIDENT",
+    options: Parameters<typeof resolveAccountBudgetAlert>[4] = { renewLease: async () => { renewals++; } }) =>
     resolveAccountBudgetAlert(service as unknown as Parameters<typeof resolveAccountBudgetAlert>[0], run, [order], next, options);
   return { run, order, alert, decision, reservation, rows, reads, writes, writeResults, readResults, resolve,
     renewals: () => renewals, afterWrite: (callback: () => void) => { afterWrite = callback; } };
@@ -131,6 +132,31 @@ test("missing/current incomplete order, decision or ACK remain visible and unmod
   for (const change of changes) {
     const f = fixture(); change(f); assert.equal((await f.resolve()).status, "DEFERRED");
     assert.equal(f.writes.length, 0); assert.equal(f.alert.resolved_at, null);
+  }
+});
+
+test("an unreserved BUY diagnostic closes only after the exact fill, protection and disabled budget policy are proven", async () => {
+  for (const scenario of ["settled", "budget-required", "not-protected", "unreconciled", "different-ack",
+    "unknown-budget", "unfilled", "wrong-shard"] as const) {
+    const f = fixture();
+    f.rows.account_order_budget_reservations = [];
+    f.alert.code = "COINOPS_ACCOUNT_ORDER_NOT_SUBMITTED";
+    f.order.status = "FILLED";
+    f.order.executed_quantity = "0.175";
+    f.decision.action_type = "OPEN_ENTRY_MARKET";
+    if (scenario === "unreconciled") f.order.trades_reconciled = false;
+    if (scenario === "different-ack") f.decision.observed_next_state = { exchange_order_id: "another" };
+    if (scenario === "unknown-budget") f.alert.code = "COINOPS_ACCOUNT_ORDER_BUDGET_UNKNOWN";
+    if (scenario === "unfilled") { f.order.status = "NEW"; f.order.executed_quantity = "0"; }
+    if (scenario === "wrong-shard") {
+      f.reservation.executor_shard_id = "executor-01";
+      f.rows.account_order_budget_reservations.push(f.reservation);
+    }
+    const resolution = f.resolve(scenario === "not-protected" ? undefined : "PROTECTED_DISPATCH_RECONCILED",
+      { renewLease: async () => {}, proveUnreservedBuy: async () => scenario !== "budget-required" });
+    if (scenario === "wrong-shard") await assert.rejects(resolution, /PROOF_INVALID/);
+    else assert.equal((await resolution).status, scenario === "settled" ? "RESOLVED" : "DEFERRED");
+    assert.equal(f.writes.length, scenario === "settled" ? 1 : 0);
   }
 });
 

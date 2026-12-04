@@ -69,7 +69,8 @@ async function readAlert(service: Service, run: Run): Promise<Alert | null> {
   return rows[0] ?? null;
 }
 
-async function heldDispatchCompleted(service: Service, run: Run, alert: Alert, orders: readonly Order[]) {
+async function heldDispatchCompleted(service: Service, run: Run, alert: Alert, orders: readonly Order[],
+  proveUnreservedBuy?: () => Promise<boolean>) {
   if (!run.engine || run.engine.exchange_account_id !== run.exchange_account_id
     || run.engine.trading_engine_id !== run.trading_engine_id || !run.engine.executor_shard_id
     || !alert.id || !BUDGET_CODES.has(alert.code) || !validTime(alert.first_seen_at) || !validTime(alert.last_seen_at)
@@ -106,20 +107,29 @@ async function heldDispatchCompleted(service: Service, run: Run, alert: Alert, o
     if (failed) throw failed.reason;
     return results.map(result => (result as PromiseFulfilledResult<unknown[]>).value) as [Decision[], Reservation[]];
   });
-  if (decisions.length !== 1 || reservations.length !== 1) return false;
+  if (decisions.length !== 1 || reservations.length > 1) return false;
   const decision = decisions[0], reservation = reservations[0];
   if (!sameScope(decision, run) || decision.environment !== "REAL" || decision.cycle_id !== run.id
     || decision.decision_id !== order.strategy_decision_id || decision.slot_id !== order.slot_id
     || decision.operation_sequence !== order.operation_sequence || decision.asset !== run.asset
-    || reservation.operator_id !== run.operator_id || reservation.exchange_account_id !== run.exchange_account_id
-    || reservation.trading_engine_id !== run.trading_engine_id || reservation.executor_shard_id !== run.engine.executor_shard_id
-    || reservation.client_order_id !== order.client_order_id)
+    || reservation && (reservation.operator_id !== run.operator_id || reservation.exchange_account_id !== run.exchange_account_id
+      || reservation.trading_engine_id !== run.trading_engine_id || reservation.executor_shard_id !== run.engine.executor_shard_id
+      || reservation.client_order_id !== order.client_order_id))
     throw new Error("COINOPS_LIVE_ACCOUNT_BUDGET_ALERT_PROOF_INVALID");
-  return decision.result === "COMPLETED" && validTime(decision.completed_at) && validTime(decision.exchange_ack_at)
-    && decision.observed_next_state?.exchange_order_id === order.exchange_order_id
-    && (order.side === "SELL" ? decision.action_type === "CREATE_TP"
-      : ["OPEN_INITIAL_MARKET", "OPEN_ENTRY_MARKET", "ARM_NEXT_BUY", "CANCEL_REPLACE_NEXT_BUY"].includes(decision.action_type))
-    && validTime(reservation.reserved_at) && validTime(reservation.acknowledged_at)
+  if (decision.result !== "COMPLETED" || !validTime(decision.completed_at) || !validTime(decision.exchange_ack_at)
+    || decision.observed_next_state?.exchange_order_id !== order.exchange_order_id
+    || !(order.side === "SELL" ? decision.action_type === "CREATE_TP"
+      : ["OPEN_INITIAL_MARKET", "OPEN_ENTRY_MARKET", "ARM_NEXT_BUY", "CANCEL_REPLACE_NEXT_BUY"].includes(decision.action_type)))
+    return false;
+  if (!reservation) {
+    // An authenticated pre-POST rejection can occur on an account that has
+    // never required a reservation. Only a protected, reconciled fill can
+    // settle this exact BUY diagnostic via the live policy proof.
+    return alert.code === "COINOPS_ACCOUNT_ORDER_NOT_SUBMITTED" && order.side === "BUY"
+      && order.status === "FILLED" && Number(order.executed_quantity) > 0 && order.trades_reconciled
+      && proveUnreservedBuy !== undefined && await proveUnreservedBuy();
+  }
+  return validTime(reservation.reserved_at) && validTime(reservation.acknowledged_at)
     && Date.parse(reservation.acknowledged_at) >= Date.parse(reservation.reserved_at);
 }
 
@@ -138,10 +148,12 @@ function writeFailure(error: unknown, status: number | undefined, attempt: numbe
  * proven completed hold, never certifies current Binance budget or retries a
  * financial operation. An absent target performs no empty UPDATE. */
 export async function resolveAccountBudgetAlert(service: Service, run: Run, orders: readonly Order[], next: string,
-  options: { renewLease?: () => Promise<void> } = {}): Promise<{ status: "ABSENT" | "DEFERRED" | "RESOLVED" }> {
+  options: { renewLease?: () => Promise<void>; proveUnreservedBuy?: () => Promise<boolean> } = {}): Promise<{ status: "ABSENT" | "DEFERRED" | "RESOLVED" }> {
   const alert = await readAlert(service, run);
   if (!alert || alert.resolved_at !== null) return { status: "ABSENT" };
-  if (!ALLOWED_NEXT.has(next) || !await heldDispatchCompleted(service, run, alert, orders)) return { status: "DEFERRED" };
+  const proveUnreservedBuy = next === "PROTECTED_DISPATCH_RECONCILED" ? options.proveUnreservedBuy : undefined;
+  if (!ALLOWED_NEXT.has(next) || !await heldDispatchCompleted(service, run, alert, orders, proveUnreservedBuy))
+    return { status: "DEFERRED" };
   const resolvedAt = new Date().toISOString();
   for (let attempt = 1; attempt <= 2; attempt++) {
     // The production caller must hold and renew the actual run lease. No

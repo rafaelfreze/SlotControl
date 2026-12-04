@@ -13,6 +13,10 @@ BNB continua exigindo a cotação para contabilização.
 O procedimento abaixo documenta a regra anterior. As evidências pré-POST
 assinadas e a recuperação de ordens legadas continuam válidas no escopo
 original. Uma ordem com resultado incerto segue a reconciliação normal.
+Se uma BUY antes rejeitada tiver fill confirmado e nenhum orçamento por conta
+for exigido pela política ou pelo executor, o reconciliador encerra seu aviso
+de envio após conferir o TP, o fill e o ACK da decisão exata. Ordens com
+reserva seguem exigindo o ACK da própria reserva.
 
 
 CoinOps · Supabase `otdfpmsegjxpqrzisfmi` · schema `coinops` · REAL.

@@ -2285,7 +2285,14 @@ async function advanceLiveRunOnce(runId: string, source: string): Promise<LiveAd
     // or resolves another incident. Unsettled evidence keeps entries pending.
     stage = "RESOLVE_ACCOUNT_BUDGET_ALERT";
     const budgetResolution = await resolveAccountBudgetAlert(service, run, current.orders,
-      "PROTECTED_DISPATCH_RECONCILED", { renewLease: () => renewLease(service, run) });
+      "PROTECTED_DISPATCH_RECONCILED", {
+        renewLease: () => renewLease(service, run),
+        proveUnreservedBuy: async () => {
+          const executor = await loadLiveEngineExecutorStatus(run);
+          return executor.gate === "LIVE_EXECUTOR_ACTIVE" && executor.health?.account_order_budget_enforced === false
+            && !await accountExecutionPolicyRequired(service, run);
+        },
+      });
     if (budgetResolution.status === "DEFERRED")
       return { status: "RETRY", code: "COINOPS_LIVE_ACCOUNT_BUDGET_RECOVERY_PENDING" };
     stage = "CONFIG_UPDATE";
