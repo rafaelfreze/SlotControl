@@ -20,6 +20,7 @@ import { AccountSelector } from "./account-selector";
 import { AccountFundingCard } from "./account-funding-card";
 import type { FundingSummary } from "@/lib/execution/account-funding";
 import { clearAutomationReadRecovery } from "./automation-read-recovery";
+import { mergeDisplaySymbolRules, type DisplaySymbolRule } from "./display-symbol-rules";
 import { FUNDING_WARNING_AWARENESS_KEY, fundingOnlyBannerAcknowledged, fundingWarningFingerprint,
   readFundingWarningAwareness, updateFundingWarningAwareness } from "./funding-warning-awareness";
 import "./funding-warning-awareness.css";
@@ -129,7 +130,7 @@ export function PremiumAutomation({ view, data: initialData, userLabel, strategy
     try { clearAutomationReadRecovery(window.sessionStorage, window.location.pathname); } catch { /* optional browser storage */ }
   }, []);
   const [healthObservations, setHealthObservations] = useState<Array<{ engineId: string; status: LiveExecutorStatus }>>([]);
-  const [symbolRules, setSymbolRules] = useState<Array<{ symbol: string; quantityStep: number; observedAt: string }>>([]);
+  const [symbolRules, setSymbolRules] = useState<DisplaySymbolRule[]>([]);
   const [healthPending, setHealthPending] = useState(Boolean(initialData.deferredHealth));
   const [healthClock, setHealthClock] = useState(0);
   useEffect(() => {
@@ -142,9 +143,11 @@ export function PremiumAutomation({ view, data: initialData, userLabel, strategy
       void fetch("/api/coinops-executor-observations", { cache: "no-store", signal: AbortSignal.any([abort.signal, AbortSignal.timeout(20_000)]) })
       .then((response) => response.ok ? response.json() : null)
       .then((result) => { if (!abort.signal.aborted) {
+        const receivedAt = Date.now();
         setHealthObservations(Array.isArray(result?.observations) ? result.observations : []);
-        setSymbolRules(Array.isArray(result?.symbolRules) ? result.symbolRules : []);
-        setHealthClock(Date.now());
+        setSymbolRules((previous) => mergeDisplaySymbolRules(previous,
+          Array.isArray(result?.symbolRules) ? result.symbolRules : [], result?.observedAt, receivedAt));
+        setHealthClock(receivedAt);
       } })
       .catch(() => { if (!abort.signal.aborted) setHealthObservations([]); })
       .finally(() => { inFlight = false; if (!abort.signal.aborted) setHealthPending(false); });
@@ -170,10 +173,7 @@ export function PremiumAutomation({ view, data: initialData, userLabel, strategy
         ...(scoped.livePreparation ? { livePreparation: { ...scoped.livePreparation, executor } } : {}),
         ...(scoped.nativeLiveControl ? { nativeLiveControl: { ...scoped.nativeLiveControl, executor } } : {}),
       };
-      const rule = symbolRules.find((item) => item.symbol === engine.symbol
-        && Number.isFinite(item.quantityStep) && item.quantityStep > 0
-        && Date.parse(item.observedAt) - healthClock <= 2_000
-        && healthClock - Date.parse(item.observedAt) < 10 * 60_000);
+      const rule = symbolRules.find((item) => item.symbol === engine.symbol && item.expiresAt > healthClock);
       const asset = engine.asset;
       const live = scoped.liveAssetData?.[asset];
       if (live) updated.liveAssetData = { ...scoped.liveAssetData, [asset]: { ...live, displayQuantityStep: rule?.quantityStep ?? null } };
