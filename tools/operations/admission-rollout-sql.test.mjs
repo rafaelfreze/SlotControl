@@ -98,3 +98,55 @@ test('retired03 remains excluded; certification is service-only and cannot admit
  assert.equal((await preview('executor-03')).reason,'EXECUTOR_DISABLED_OR_MISSING');
  assert.equal(await value("select has_function_privilege('authenticated','coinops.certify_executor_admission(text,text,text,text,jsonb)','execute')v"),false);
 });
+
+test('70% policy takes effect on a fresh sample and preserves verified runtime evidence',async()=>{
+ const original=await q("select shard_id,target_sha,runtime_sha256,node_version,verified_at from coinops.executor_admission_attestations order by shard_id");
+ await fresh('executor-01','binance_weight_average=3300');
+ await fresh('executor-02','binance_weight_average=3200');
+ assert.equal((await preview('executor-01')).code,'CAPACITY_REQUIRED');
+ assert.equal((await preview('executor-02')).code,'CAPACITY_REQUIRED');
+
+ await db.exec(migration('20261204132000_coinops_admission_projection_70.sql'));
+ assert.deepEqual(await q("select shard_id,target_sha,runtime_sha256,node_version,verified_at from coinops.executor_admission_attestations order by shard_id"),original);
+ assert.equal((await preview('executor-01')).reason,'HYSTERESIS_EVIDENCE_MISSING');
+ for(const shard of ['executor-01','executor-02']){
+  await fresh(shard);
+  const decision=await preview(shard);
+  assert.equal(decision.code,'CAPACITY_OK');
+  assert.equal(decision.policy.version,'capacity-v4-20261204');
+  assert.equal(decision.admission_limit_weight,4200);
+  assert.equal(decision.recovery_headroom_weight,1800);
+ }
+ assert.equal((await preview('executor-01')).projected_percent,70);
+ assert.equal((await preview('executor-03')).reason,'EXECUTOR_DISABLED_OR_MISSING');
+ await db.exec("insert into coinops.executor_shards(id,egress_ipv4,enabled) values('executor-04','192.0.2.4',false)");
+ assert.equal(await value("select admission_ratio::text v from coinops.executor_shards where id='executor-04'"),'0.7000');
+ assert.equal((await preview('executor-04')).reason,'EXECUTOR_DISABLED_OR_MISSING');
+});
+
+test('above 70% blocks and returning to 70% reopens on the next healthy sample',async()=>{
+ await fresh('executor-01','binance_weight_average=3300.01');
+ assert.equal((await preview('executor-01')).reason,'SUSTAINED_PROJECTION_ABOVE_ADMISSION_LIMIT');
+ assert.equal((await preview('executor-02')).code,'CAPACITY_OK');
+ await fresh('executor-01','binance_weight_average=3300');
+ assert.equal((await preview('executor-01')).code,'CAPACITY_OK');
+});
+
+test('the 70% policy preserves reservations, operational gates, and workload certification',async()=>{
+ await db.exec(`insert into coinops.executor_capacity_admissions(engine_id,shard_id,reserved_weight,reserved_at,expires_at,environment) values('${engine}','executor-01',900,now(),now()+interval '1 minute','REAL')`);
+ assert.equal((await preview('executor-01')).reason,'SUSTAINED_PROJECTION_ABOVE_ADMISSION_LIMIT');
+ assert.equal((await preview('executor-02')).reserved_weight,0);
+ await db.exec('delete from coinops.executor_capacity_admissions');
+ await fresh('executor-01','binance_weight_current=4500');
+ assert.equal((await preview('executor-01')).reason,'BINANCE_WEIGHT_CRITICAL_NOW');
+ await fresh('executor-01','binance_weight_current=2300,binance_weight_samples=14');
+ assert.equal((await preview('executor-01')).reason,'CAPACITY_TELEMETRY_MISSING_OR_STALE');
+ await fresh('executor-01','binance_weight_samples=15,cpu_percent=70');
+ assert.equal((await preview('executor-01')).reason,'EXECUTOR_RESOURCE_HEADROOM_LOW');
+ await fresh('executor-01','cpu_percent=4');
+ await db.exec("update coinops.watchdog_checks set blocked_engines=1 where shard_id='executor-01'");
+ assert.equal((await preview('executor-01')).reason,'ENGINE_RECOVERY_IN_PROGRESS');
+ assert.equal((await preview('executor-02')).code,'CAPACITY_OK');
+ const profile=await value("select coinops.preview_engine_slot_admission('executor-02','REAL',array[50],null)v");
+ assert.equal(profile.reason,'SLOT_WORKLOAD_UNCERTIFIED');
+});

@@ -1,5 +1,19 @@
 # Admission Gate v3 — pressão sustentada e histerese
 
+## Política v4 vigente desde 04/12/2026
+
+`20261204132000_coinops_admission_projection_70.sql` eleva o teto de admissão
+sustentada para 70%, inclusive no ponto de igualdade. Com limite 6000,
+o teto é 4200 e a margem nominal de recuperação é 1800. O cálculo inclui
+reservas e o custo certificado da carga solicitada. A próxima amostra
+saudável dentro do teto pode reabrir a admissão, sem a antiga janela de 600 s.
+Continuam exigidas 15 amostras válidas, telemetria fresca e paridade da frota.
+Pressão atual crítica (75%), projeção instantânea crítica (90%), recursos,
+fila, erros de transporte e Watchdog continuam avaliados independentemente.
+O coletor registra a transição na revisão v4, sem reprocessar amostras antigas.
+
+As seções seguintes documentam a revisão v3 histórica.
+
 Produto CoinOps; Supabase `otdfpmsegjxpqrzisfmi`, schema `coinops`.
 Mudança exclusiva no control plane: não modifica estratégia, contas, motores,
 ordens, TP, NEXT BUY, vault, credenciais ou runtime dos executores.

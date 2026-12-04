@@ -404,6 +404,13 @@ no ambiente de destino antes de operação remota.
   O comando padrão/`--verify` é somente leitura. Nunca atualizar atestação por
   UPDATE manual ou copiar perfil 50/100 entre releases; não alterar timers nem
   forçar CAPACITY_OK. Ver `docs/COINOPS_CAPACITY_READINESS_20261027.md`.
+- Política vigente desde 04/12/2026, `capacity-v4-20261204`: projeção sustentada
+  incluindo reservas e nova carga admite até 70% (4200/6000). A margem nominal
+  é 30% e a reabertura ocorre na próxima amostra saudável até o mesmo teto.
+  A faixa antiga de 60% e os 600 segundos são históricos. Permanecem 15
+  amostras, limites críticos atuais de 75% e de projeção instantânea de 90%,
+  critérios de saúde, certificação, Watchdog e reserva serial. Pico histórico
+  ainda pode mostrar OBSERVE com +1 SIM. Ver `docs/COINOPS_ADMISSION_HYSTERESIS_20260930.md`.
 
 ### Contrato multi-shard e onboarding
 
