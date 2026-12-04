@@ -1,4 +1,9 @@
 const BINANCE_PUBLIC_HOSTS = ["https://data-api.binance.vision", "https://api.binance.com"] as const;
+export const PUBLIC_SYMBOL_RULE_CACHE_SECONDS = 300;
+
+export function publicSymbolRuleCacheWindow(now: number) {
+  return Math.floor(now / (PUBLIC_SYMBOL_RULE_CACHE_SECONDS * 1_000));
+}
 
 /** Only successful, exact-symbol responses reach the public display cache. */
 export async function fetchPublicSymbolRule(symbol: string, fetcher: typeof fetch = fetch) {

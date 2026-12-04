@@ -14,6 +14,9 @@
     "app/automacao/page.tsx": {
       "regions": ["gru1"]
     },
+    "app/api/coinops-executor-observations/route.ts": {
+      "regions": ["gru1"]
+    },
     "app/api/cron/testnet-execution/route.ts": {
       "regions": ["gru1"],
       "maxDuration": 60

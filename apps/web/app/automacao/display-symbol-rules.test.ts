@@ -1,11 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fetchPublicSymbolRule } from "../../lib/coinops-monitoring/public-symbol-rule-read.ts";
+import { fetchPublicSymbolRule, publicSymbolRuleCacheWindow } from "../../lib/coinops-monitoring/public-symbol-rule-read.ts";
 import { mergeDisplaySymbolRules } from "./display-symbol-rules.ts";
 
 const observedAt = "2026-12-04T02:00:00.000Z";
 const btcRule = { symbol: "BTCBRL", quantityStep: .00001, observedAt };
 const receivedAt = Date.parse(observedAt) - 30_000; // Independent phone clock.
+
+test("the current collection window cannot reuse an expired provider cache key", () => {
+  const at = Date.parse(observedAt);
+  assert.equal(publicSymbolRuleCacheWindow(at), publicSymbolRuleCacheWindow(at + 299_999));
+  assert.notEqual(publicSymbolRuleCacheWindow(at), publicSymbolRuleCacheWindow(at + 300_000));
+  const serverTime = new Date(at + 20 * 60_000).toISOString();
+  assert.notEqual(publicSymbolRuleCacheWindow(at), publicSymbolRuleCacheWindow(Date.parse(serverTime)));
+  assert.deepEqual(mergeDisplaySymbolRules([], [btcRule], serverTime, receivedAt), []);
+  const refreshed = { ...btcRule, observedAt: serverTime };
+  assert.deepEqual(mergeDisplaySymbolRules([], [refreshed], serverTime, receivedAt),
+    [{ ...refreshed, expiresAt: receivedAt + 600_000 }]);
+});
 
 test("display evidence survives an incomplete response and expires on its original schedule", () => {
   const collected = mergeDisplaySymbolRules([], [btcRule], "2026-12-04T02:01:00.000Z", receivedAt);
