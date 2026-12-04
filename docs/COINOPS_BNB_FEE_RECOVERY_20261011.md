@@ -1,5 +1,20 @@
 # Reserva BNB Spot — rejeição pré-POST e recuperação segura
 
+## Regra vigente a partir de 04/12/2026
+
+BNB Spot livre até 0,00001 é um aviso por motor com leitura recente. Entradas
+e reconciliação seguem normalmente com saldo da compra, filtros, caps, gates
+e ownership válidos. Quando a Binance cobra comissão em outro ativo, o
+ledger usa o ativo e a quantidade confirmados no fill. A reposição de BNB
+é opcional para o desconto. Uma leitura insuficiente ou a falta de cotação
+para exibir o aviso não impede BUY. Uma comissão efetivamente cobrada em
+BNB continua exigindo a cotação para contabilização.
+
+O procedimento abaixo documenta a regra anterior. As evidências pré-POST
+assinadas e a recuperação de ordens legadas continuam válidas no escopo
+original. Uma ordem com resultado incerto segue a reconciliação normal.
+
+
 CoinOps · Supabase `otdfpmsegjxpqrzisfmi` · schema `coinops` · REAL.
 
 ## Incidente comprovado

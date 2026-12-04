@@ -3,7 +3,7 @@ import test from "node:test";
 import { buildAuditReport } from "./report-engine.ts";
 import { REPORT_VERSION } from "./filters.ts";
 test("v23 preserves physical cash and signed historical proof without claiming fill or resetting strategy", () => {
-  assert.equal(REPORT_VERSION, 32);
+  assert.equal(REPORT_VERSION, 33);
   const report = buildAuditReport({ sources: {}, incompleteSources: [], warnings: [],
     generatedAt: "2026-10-07T14:00:00Z", scope: { tenantId: "fixture", userId: "fixture" } },
     { start: "2026-10-07T00:00:00Z", end: "2026-10-08T00:00:00Z", assets: ["BTC", "SOL"], environments: ["REAL"] });
@@ -17,13 +17,11 @@ test("v23 preserves physical cash and signed historical proof without claiming f
   assert.match(String(recovery?.notes), /arquivado, não apagado/);
   assert.match(String(recovery?.notes), /journal do runtime fixado/);
   const fees = report.datasets.rules.find(row => row.parameter === "physical_spot_bnb_fee_reserve");
-  assert.equal(fees?.value, "FRESH_SPOT_BNB_HOLD_BEFORE_BUY_NO_TP_CHANGE");
-  assert.match(String(fees?.notes), /estritamente >0\.00001/);
-  assert.match(String(fees?.notes), /30s/);
-  assert.match(String(fees?.notes), /preserva TP\/fills\/reconciliação/);
-  assert.match(String(fees?.notes), /503 genérico e timeout não/);
-  assert.match(String(fees?.source), /ENTRY_BNB_FEE_BALANCE_HOLD\/ENTRY_BNB_FEE_BALANCE_AVAILABLE/);
-  assert.match(String(fees?.notes), /BNB_FEE_READ.*5min/);
-  assert.match(String(fees?.notes), /resume exige evidência BNB fresca sob lease\/CAS/);
-  assert.match(String(fees?.notes), /HOLD\/AVAILABLE não são gain\/fill/);
+  assert.equal(fees?.version, 2);
+  assert.equal(fees?.value, "FRESH_SPOT_BNB_ADVISORY_ONLY_NATIVE_FEES");
+  assert.match(String(fees?.notes), /até 0\.00001.*até 30s/);
+  assert.match(String(fees?.notes), /não impede BUY/);
+  assert.match(String(fees?.notes), /ativo e a quantidade reais da comissão de cada fill/);
+  assert.match(String(fees?.source), /ENTRY_BNB_FEE_RESERVE_WARNING\/ENTRY_BNB_FEE_BALANCE_AVAILABLE/);
+  assert.match(String(fees?.source), /histórico: ENTRY_BNB_FEE_BALANCE_HOLD/);
 });

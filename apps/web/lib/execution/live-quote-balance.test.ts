@@ -4,7 +4,8 @@ import test from "node:test";
 import * as slotTopology from "./engine-slot-topology.ts";
 import ts from "typescript";
 import { liveQuoteBalanceCheck } from "./live-quote-balance.ts";
-import { liveBnbFeeBalanceCheck } from "./live-bnb-fee-balance.ts";
+import { liveBnbFeeReserveObservation } from "./live-bnb-fee-balance.ts";
+import { readLiveBnbFeeAlerts } from "./live-bnb-fee-alert-read.ts";
 import { LiveReadUnavailable, liveFailureEvidence } from "./live-read-error.ts";
 import { readLiveExposure } from "./live-exposure-read.ts";
 import { resolveAccountBudgetAlert, AccountBudgetAlertResolutionError } from "./live-account-budget-alert.ts";
@@ -112,6 +113,11 @@ function fixture(options: { initial?: boolean; free?: number; asset?: "BTC" | "S
       is: (k: string, v: unknown) => { filters[k] = v; return chain; },
       in: (k: string, v: unknown[]) => { filters[`in:${k}`] = v; return chain; },
       order: () => chain, abortSignal: () => chain,
+      limit: async (n: number) => {
+        const keys = filters["in:alert_key"] as string[];
+        return { error: null, data: keys.filter((key) => warnings.has(key))
+          .slice(0, n).map((key) => ({ alert_key: key, ...warnings.get(key) })) };
+      },
       range: (start: number, end: number) => { page = [start, end]; return chain; },
       upsert: (v: Record<string, unknown>) => { data = v; return chain; },
       update: (v: Record<string, unknown>) => { data = v; return chain; },
@@ -126,7 +132,8 @@ function fixture(options: { initial?: boolean; free?: number; asset?: "BTC" | "S
     "./engine-slot-topology": slotTopology,
     "./live-account-budget-alert": { resolveAccountBudgetAlert, AccountBudgetAlertResolutionError },
     "./live-quote-balance": { liveQuoteBalanceCheck },
-    "./live-bnb-fee-balance": { liveBnbFeeBalanceCheck },
+    "./live-bnb-fee-balance": { liveBnbFeeReserveObservation },
+    "./live-bnb-fee-alert-read": { readLiveBnbFeeAlerts },
     "./live-read-error": { LiveReadUnavailable, liveFailureEvidence },
     "./live-exposure-read": { readLiveExposure },
     "./live-executor-transport": { readLiveExecutorState: async () => state,
@@ -234,83 +241,51 @@ test("real reconciler holds a certified unsent BUY before permits/guard/POST; am
   assert.equal(ambiguous.writes.length, 0);
 });
 
-test("BNB fee hold before first/NEXT BUY preserves every resident and emits only transitions across engine/currency", async () => {
+test("zero BNB permits first and NEXT BUY for BTC and SOL in both quote assets", async () => {
   for (const asset of ["BTC", "SOL"] as const) for (const quote of ["BRL", "USDT"] as const)
     for (const initial of [true, false]) for (const engineId of ["engine-a", "engine-b"]) {
-      const f = fixture({ asset, quote, initial, engineId, free: 100, bnbFree: .00001, withTp: !initial });
+      const f = fixture({ asset, quote, initial, engineId, free: 100, bnbFree: 0, withTp: !initial });
       const before = structuredClone(f.tp);
-      assert.equal(await f.execute(), "BNB_FEE_BALANCE_HOLD");
-      assert.equal(f.calls.length, 0);
-      assert.equal(f.events[0].type, "ENTRY_BNB_FEE_BALANCE_HOLD");
+      f.state.bnb_quote_price.observedAt = new Date(Date.now() - 31_000).toISOString();
+      const expected = initial ? "INITIAL_SUBMITTED" : "NEXT_BUY_ARMED";
+      assert.equal(await f.execute(), expected);
+      assert.ok(f.calls.includes("dispatch"));
+      assert.equal(f.events[0].type, "ENTRY_BNB_FEE_RESERVE_WARNING");
       assert.equal(f.writes[0].data.severity, "WARNING");
       assert.equal(f.writes[0].data.trading_engine_id, engineId);
-      assert.equal(await f.execute(), "BNB_FEE_BALANCE_HOLD");
-      assert.equal(f.events.length, 1); assert.equal(f.writes.length, 1);
-      assert.deepEqual(f.tp, before);
-      assert.deepEqual(await f.reconcileTp(), f.tp, "resident TP observations do not require BNB funds");
+      assert.equal(await f.execute(), expected);
+      assert.equal(f.events.length, 1);
+      assert.equal(f.writes.length, 1);
+      assert.deepEqual(await f.reconcileTp(), f.tp);
       f.state.balances[1].free = .001;
-      f.state.observed_at = f.state.bnb_quote_price.observedAt = new Date().toISOString();
-      assert.equal(await f.execute(), initial ? "INITIAL_SUBMITTED" : "NEXT_BUY_ARMED");
+      f.state.observed_at = new Date().toISOString();
+      assert.equal(await f.execute(), expected);
       assert.equal(f.events[1].type, "ENTRY_BNB_FEE_BALANCE_AVAILABLE");
-      assert.ok(f.calls.includes("prepare")); assert.ok(f.calls.includes("dispatch"));
       assert.deepEqual(f.tp, before);
       assert.ok(f.writes.every((write) => !write.data.kill_switch));
     }
 });
 
-test("insufficient BNB never cancels an existing NEXT BUY, even when replacement has funded quote", async () => {
-  const f = fixture({ resident: true, free: 100, bnbFree: 0, withTp: true });
-  const before = structuredClone(f.resident);
-  assert.equal(await f.execute(), "BNB_FEE_BALANCE_HOLD");
-  assert.equal(f.calls.filter((call) => call !== "slot-update").length, 0, "resident metadata may reconcile, but no cancel/preparation/dispatch");
-  assert.deepEqual(f.resident, before);
-  f.state.balances[1].free = .001;
-  f.state.observed_at = f.state.bnb_quote_price.observedAt = new Date().toISOString();
-  assert.equal(await f.execute(), "NEXT_BUY_ARMED");
-  assert.ok(f.calls.includes("cancel"));
-});
-
-test("BNB PREPARED hold requires released canonical receipt and pending exact scoped decision", async () => {
-  const f = fixture({ prepared: true, provenUnsent: true, free: 100, bnbFree: 0, withTp: true });
-  Object.assign(f.resident, { submission_guarded_at: "2026-10-11T17:10:00Z" });
-  assert.equal(await f.reconcile(), f.resident);
-  assert.equal(await f.execute(), "BNB_FEE_BALANCE_HOLD");
-  assert.equal(f.events.length, 1); assert.equal(f.writes.length, 1);
-  assert.deepEqual(f.calls, []);
-  assert.deepEqual(await f.reconcileTp(), f.tp);
+test("BNB does not bypass Spot funding or uncertain BUY ownership", async () => {
+  const depleted = fixture({ free: 0, bnbFree: 0 });
+  assert.equal(await depleted.execute(), "QUOTE_BALANCE_HOLD");
+  assert.deepEqual(depleted.calls, []);
   const ambiguous = fixture({ prepared: true, provenUnsent: true, decisionAmbiguous: true, free: 100, bnbFree: 0 });
   Object.assign(ambiguous.resident, { submission_guarded_at: "2026-10-11T17:10:00Z" });
   await assert.rejects(ambiguous.execute(), /PREPARED_BUY_UNRESOLVED/);
   await assert.rejects(ambiguous.reconcile(), /SUBMISSION_OUTCOME_UNKNOWN/);
-  assert.deepEqual(ambiguous.calls, []); assert.deepEqual(ambiguous.writes, []);
+  assert.deepEqual(ambiguous.calls, []);
+  assert.ok(ambiguous.writes.every((write) => write.data.severity === "WARNING"));
 });
 
-test("unknown/stale BNB remains a durable read-only BUY checkpoint while TP reconciliation continues", async () => {
-  for (const prepared of [false, true]) {
-    const f = fixture({ prepared, provenUnsent: prepared, free: 100, bnbFree: 1, withTp: true });
-    if (prepared) Object.assign(f.resident, { submission_guarded_at: "2026-10-11T17:10:00Z" });
-    const before = structuredClone(f.tp);
-    f.state.bnb_quote_price.observedAt = new Date(Date.now() - 30_001).toISOString();
-    if (prepared) assert.equal(await f.reconcile(), f.resident);
-    assert.equal(await f.execute(), "BNB_FEE_READ_HOLD");
-    assert.equal(await f.execute(), "BNB_FEE_READ_HOLD");
-    assert.equal(f.writes.length, 1, "repeated observations do not spam alerts or reset the read checkpoint");
-    assert.equal(f.events.length, 0, "unknown is not reported as zero or confirmed shortage");
-    assert.deepEqual(f.calls, []);
-    assert.equal(f.writes[0].data.code, "COINOPS_LIVE_BNB_FEE_BALANCE_UNAVAILABLE");
-    assert.equal(f.writes[0].data.trading_engine_id, f.scope.trading_engine_id);
+test("missing or malformed BNB evidence produces no artificial shortage or BUY checkpoint", async () => {
+  for (const free of [undefined, NaN, -1]) {
+    const f = fixture({ free: 100, withTp: true });
+    if (free === undefined) f.state.balances.pop();
+    else f.state.balances[1].free = free;
+    assert.equal(await f.execute(), "NEXT_BUY_ARMED");
+    assert.equal(f.events.length, 0);
+    assert.equal(f.writes.length, 0);
     assert.deepEqual(await f.reconcileTp(), f.tp);
-    assert.deepEqual(f.tp, before);
-    const checkpointKey = `LIVE_RUN:run-${f.scope.trading_engine_id}:BNB_FEE_READ`;
-    f.warnings.get(checkpointKey)!.first_seen_at = new Date(Date.now() - 300_001).toISOString();
-    assert.equal(await f.execute(), "BNB_FEE_READ_HOLD");
-    assert.deepEqual(f.calls, ["prevent-new-buys"], "persistent outage uses the existing engine-only entry gate, never an order write");
-    assert.deepEqual(await f.reconcileTp(), f.tp);
-    f.state.observed_at = f.state.bnb_quote_price.observedAt = new Date().toISOString();
-    // The fixture gate is deliberately non-mutating; the actual persistent
-    // gate is recovered only by the canonical lease/CAS Watchdog runbook.
-    if (!prepared) assert.equal(await f.execute(), "NEXT_BUY_ARMED");
-    assert.deepEqual(f.tp, before);
-    assert.ok(f.writes.every((write) => !write.data.kill_switch));
   }
 });

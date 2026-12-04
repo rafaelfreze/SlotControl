@@ -2,7 +2,7 @@ import test from"node:test";import assert from"node:assert/strict";
 import{auditPartialEntryRecovery}from"./partial-entry-recovery-audit.ts";
 import{REPORT_VERSION}from"./filters.ts";
 test("v32 partial recovery evidence distinguishes authorization, exact chain and duplicate/foreign operation",()=>{
- assert.equal(REPORT_VERSION,32);
+ assert.equal(REPORT_VERSION, 33);
  const scope={run_id:"r",trading_engine_id:"e",exchange_account_id:"a",slot_id:"s",operation_sequence:3};
  const proof={policy:"ORPHANED_PARTIAL_RECOVERY_V1",...scope,slot_number:8,source_order_id:"parent",source_quantity:.004,
   source_quote:2,quote:10.5,source_committed:2.001,slot_balance:1122,authorization_event_key:"auth"};

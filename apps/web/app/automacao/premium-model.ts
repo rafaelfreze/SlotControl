@@ -7,7 +7,7 @@ import type { Props } from "./automation-mobile";
 import { isOperationalOpen } from "../../lib/slotgain/operational-slot-order.ts";
 import { pausedPositionCovered } from "../../lib/execution/paused-position-protection.ts";
 import { configuredEngineSlotCount, hasCompletePhysicalSlotSet } from "../../lib/execution/engine-slot-topology.ts";
-import { FUNDING_HOLD_LABEL } from "./funding-warning-awareness.ts";
+import { FUNDING_HOLD_LABEL, isBnbFeeAdvisory } from "./funding-warning-awareness.ts";
 
 /** Read-only view models. They never produce strategy decisions or dispatch actions. */
 export type PremiumEnvironment = "REAL" | "SHADOW" | "TESTNET";
@@ -186,7 +186,8 @@ function liveAsset(data: Props, asset: "BTC" | "SOL", now: number): PremiumAsset
     || !hasCompletePhysicalSlotSet(live.accounts.map((row) => row.slot_number), slotCount);
   const exposure = add(committed, reserved);
   const capExceeded = exposure !== null && base.cap !== null && exposure > base.cap + 1e-8;
-  const activeIssue = Boolean(live.run.last_error) || live.alerts.length > 0 || unprotected > 0 || nextCount > 1 || invariantFailed || capExceeded;
+  const hasOperationalAlert = live.alerts.some((alert) => !isBnbFeeAdvisory(alert));
+  const activeIssue = Boolean(live.run.last_error) || hasOperationalAlert || unprotected > 0 || nextCount > 1 || invariantFailed || capExceeded;
   const executorActive = (native ? data.nativeLiveControl?.executor : data.livePreparation?.executor)?.gate === "LIVE_EXECUTOR_ACTIVE";
   const paused = native ? data.nativeLiveControl?.killSwitch === true || data.nativeLiveControl?.liveEnabled !== true
     : rawField(config, "kill_switch") === true || config?.live_enabled === false;
@@ -232,13 +233,13 @@ function liveAsset(data: Props, asset: "BTC" | "SOL", now: number): PremiumAsset
       || (order.executedQuantity ?? 0) > 0 && rawField(order.raw, "trades_reconciled") !== true)
     && !live.run.last_error && unprotected === 0 && coverageAwaitingRule === 0 && nextCount <= 1 && !invariantFailed && !capExceeded
     && !paused && executorActive && live.run.status === "ACTIVE" && fresh(live.run.last_reconciled_at, now);
-  const bnbHold = live.alerts.some((row) => row.code === "COINOPS_LIVE_BNB_FEE_RESERVE_MISSING");
+  const bnbAdvisory = live.alerts.some(isBnbFeeAdvisory);
   const quoteHold = live.alerts.some((row) => row.code === "COINOPS_LIVE_QUOTE_BALANCE_INSUFFICIENT");
-  const fundingLabel = bnbHold && quoteHold ? FUNDING_HOLD_LABEL.both : bnbHold ? FUNDING_HOLD_LABEL.bnb : FUNDING_HOLD_LABEL.quote;
+  const fundingLabel = bnbAdvisory && quoteHold ? FUNDING_HOLD_LABEL.both : bnbAdvisory ? FUNDING_HOLD_LABEL.bnb : FUNDING_HOLD_LABEL.quote;
   const quoteReason = `O saldo Spot em ${base.currency} está abaixo do necessário para a próxima compra.`;
-  const bnbReason = "A reserva de BNB para taxas está abaixo do mínimo.";
-  const fundingReason = [quoteHold ? quoteReason : "", bnbHold ? bnbReason : "",
-    "Posições e TPs continuam sob reconciliação."].filter(Boolean).join(" ");
+  const bnbReason = "A reserva de BNB para desconto nas taxas está baixa.";
+  const fundingReason = [quoteHold ? quoteReason : "", bnbAdvisory ? bnbReason : "",
+    quoteHold ? "Posições e TPs continuam sob reconciliação." : "O motor continua operando com as taxas Spot da Binance."].filter(Boolean).join(" ");
   return { ...base, price, capital, committed, reserved, exposure: add(committed, reserved),
     freeCapital: difference(capital, add(committed, reserved)), realizedPnl: live.accounts.length ? sum(slots.map((slot) => slot.realizedPnl)) : null,
     fees: live.accounts.length ? sum(slots.map((slot) => slot.fees)) : null, openPnl: sum(slots.map((slot) => slot.openPnl)),
@@ -247,7 +248,7 @@ function liveAsset(data: Props, asset: "BTC" | "SOL", now: number): PremiumAsset
     entryPauseProtected,
     health: { healthy, tone: entryPauseProtected ? "ok" : fundingHold ? "attention" : activeIssue ? "error" : healthy ? "ok" : "attention", label: entryPauseProtected ? "PAUSADO · POSIÇÕES PROTEGIDAS" : fundingHold ? fundingLabel : activeIssue ? "REVISAR LIVE" : coverageAwaitingRule ? "VERIFICANDO COBERTURA DE TP" : healthy ? "OPERACIONAL" : "EM ACOMPANHAMENTO",
       reason: entryPauseProtected ? "Novas compras pausadas por você; posições e TPs antigos continuam sob reconciliação." : fundingHold ? fundingReason : live.run.last_error || (unprotected ? `${unprotected} ${unprotected === 1 ? "posição" : "posições"} com cobertura de TP a verificar.`
-        : live.alerts.length ? "Alertas ativos no ledger." : invariantFailed ? `Evidência dos ${slotCount} slots e contas incompleta.`
+        : hasOperationalAlert ? "Alertas ativos no ledger." : invariantFailed ? `Evidência dos ${slotCount} slots e contas incompleta.`
           : capExceeded ? "Exposição acima do hard cap configurado." : nextCount > 1 ? "Mais de uma BUY residente."
             : paused ? "Novas entradas protegidas pelo controle do ativo." : coverageAwaitingRule ? "Aguardando o tamanho de lote da Binance para conferir o resíduo das posições."
               : !executorActive ? "Executor LIVE sem confirmação operacional atual."

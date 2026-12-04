@@ -3,8 +3,8 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
 import { readLiveBnbFeeAlerts } from "./live-bnb-fee-alert-read.ts";
-import { liveBnbFeeBalanceCheck } from "./live-bnb-fee-balance.ts";
-import { LiveReadUnavailable } from "./live-read-error.ts";
+import { liveBnbFeeReserveObservation } from "./live-bnb-fee-balance.ts";
+
 
 const source = readFileSync(new URL("./robot-v1-live-server.ts", import.meta.url), "utf8");
 const run = { id: "run-a", trading_engine_id: "engine-a", exchange_account_id: "account-a", quote_asset: "BRL" };
@@ -69,7 +69,7 @@ const row = (key: string, resolved: string | null): Row => ({ ...run, alert_key:
   code: key === readKey ? "COINOPS_LIVE_BNB_FEE_BALANCE_UNAVAILABLE" : "COINOPS_LIVE_BNB_FEE_RESERVE_MISSING",
   resolved_at: resolved });
 
-test("BNB entry gate: same decisions and writes, two fresh GETs become one, no cross-engine/account rows", async () => {
+test("BNB advisory: same diagnostics and writes, two fresh GETs become one, no cross-engine/account rows", async () => {
   let scenarios = 0, beforeReads = 0, afterReads = 0;
   for (const checkpoint of [undefined, null, fixedTime]) for (const prior of [undefined, null, fixedTime])
     for (const free of [0, 0.00001, 0.001]) {
@@ -82,11 +82,11 @@ test("BNB entry gate: same decisions and writes, two fresh GETs become one, no c
       const outcomes = [];
       for (const read of [twoReadBaseline, readLiveBnbFeeAlerts]) {
         const service = client(rows), events: unknown[] = [];
-        const check = isolated("holdEntryForBnbFeeBalance", { readLiveBnbFeeAlerts: read,
-          liveBnbFeeBalanceCheck: (s: typeof state, quote: string) => liveBnbFeeBalanceCheck(s, quote, Date.parse(fixedTime)),
-          LiveReadUnavailable, event: async (...args: unknown[]) => { events.push(args.slice(2)); },
+        const check = isolated("recordEntryBnbFeeAdvisory", { readLiveBnbFeeAlerts: read,
+          liveBnbFeeReserveObservation: (s: typeof state, quote: string) => liveBnbFeeReserveObservation(s, quote, Date.parse(fixedTime)),
+          event: async (...args: unknown[]) => { events.push(args.slice(2)); },
           owned: () => ({}), Date: class extends Date { constructor() { super(fixedTime); } } });
-        const result = await check(service, run, { id: "slot-a", slot_number: 1, operation_sequence: 3 }, state);
+        const result = await check(service, run, state);
         outcomes.push({ result, events, writes: service.calls.writes });
         if (read === twoReadBaseline) beforeReads += service.calls.reads; else afterReads += service.calls.reads;
       }
@@ -108,23 +108,24 @@ test("alert reads are fresh per invocation and fail closed on provider, duplicat
   await assert.rejects(readLiveBnbFeeAlerts(unexpected as never, run), /ALERT_UNAVAILABLE/);
 });
 
-test("malformed/stale BNB observation preserves the read hold before any alert lookup", async () => {
-  const service = client([]), holds: unknown[] = [];
-  const check = isolated("holdEntryForBnbFeeBalance", { readLiveBnbFeeAlerts,
-    liveBnbFeeBalanceCheck: () => { throw new LiveReadUnavailable("COINOPS_LIVE_BNB_FEE_BALANCE_UNAVAILABLE", "snapshot/bnb_fee", 1); },
-    LiveReadUnavailable, liveFailureEvidence: () => ({ root: "fixture" }),
-    holdTransientExecutorRead: async (...args: unknown[]) => { holds.push(args.slice(2)); } });
-  assert.equal(await check(service, run, {}, {}), "BNB_FEE_READ_HOLD");
-  assert.equal(service.calls.reads, 0); assert.equal(holds.length, 1);
+test("unproven BNB evidence is ignored without a diagnostic read or financial hold", async () => {
+  const service = client([]);
+  const check = isolated("recordEntryBnbFeeAdvisory", { readLiveBnbFeeAlerts, liveBnbFeeReserveObservation: () => null });
+  assert.equal(await check(service, run, {}), undefined);
+  assert.equal(service.calls.reads, 0);
 });
 
-test("a failed combined diagnostic read cannot produce a financial decision or diagnostic write", async () => {
-  const service = client([], { code: "42501" }), events: unknown[] = [];
-  const check = isolated("holdEntryForBnbFeeBalance", { readLiveBnbFeeAlerts,
-    liveBnbFeeBalanceCheck: () => ({ sufficient: true }),
+test("an advisory provider failure is recorded without propagating into trading", async () => {
+  const service = client([], { code: "42501" }), events: unknown[] = [], warnings: string[] = [];
+  const check = isolated("recordEntryBnbFeeAdvisory", { readLiveBnbFeeAlerts,
+    liveBnbFeeReserveObservation: () => ({ sufficient: true }),
+    console: { warn: (value: string) => warnings.push(value) },
     event: async (...args: unknown[]) => { events.push(args); } });
-  await assert.rejects(check(service, run, {}, {}), /ALERT_UNAVAILABLE/);
-  assert.equal(service.calls.reads, 1); assert.deepEqual(service.calls.writes, []); assert.deepEqual(events, []);
+  assert.equal(await check(service, run, {}), undefined);
+  assert.equal(service.calls.reads, 1);
+  assert.deepEqual(service.calls.writes, []);
+  assert.deepEqual(events, []);
+  assert.match(warnings[0], /COINOPS_LIVE_BNB_ADVISORY_UNAVAILABLE/);
 });
 
 test("capital audit confirmation uses a local index with the same first-order match and no extra ledger read", async (context) => {

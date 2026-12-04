@@ -144,18 +144,17 @@ test("historical crossed levels never hide present LIVE faults or missing protec
   });
 });
 
-test("current Spot and BNB holds name the missing reserve despite historical crossed levels", () => {
+test("a BNB advisory preserves operational health and an independent Spot shortage stays visible", () => {
   for (const [code, label, reason] of [
     ["COINOPS_LIVE_QUOTE_BALANCE_INSUFFICIENT", "AGUARDANDO SALDO", /saldo Spot em BRL/],
-    ["COINOPS_LIVE_BNB_FEE_RESERVE_MISSING", "AGUARDANDO BNB", /reserva de BNB para taxas/],
+    ["COINOPS_LIVE_BNB_FEE_RESERVE_MISSING", "BNB BAIXO", /O motor continua operando com as taxas Spot/],
   ] as const) {
     const data = historicalMissedLiveFixture();
     data.liveAssetData!.SOL!.alerts.push({ code, severity: "WARNING", last_seen_at: AT });
     const model = buildPremiumAssets(data, "REAL", NOW)[1];
-    assert.equal(model.health.healthy, false);
+    assert.equal(model.health.healthy, label === "BNB BAIXO");
     assert.equal(model.health.label, label);
     assert.match(model.health.reason, reason);
-    if (label === "AGUARDANDO BNB") assert.doesNotMatch(model.health.reason, /Spot|BRL/);
     assert.equal(model.activeIssueCount, 1); assert.equal(model.alerts[0].code, code);
   }
   const data = historicalMissedLiveFixture();
@@ -163,8 +162,11 @@ test("current Spot and BNB holds name the missing reserve despite historical cro
     { code: "COINOPS_LIVE_QUOTE_BALANCE_INSUFFICIENT", severity: "WARNING", last_seen_at: AT },
     { code: "COINOPS_LIVE_BNB_FEE_RESERVE_MISSING", severity: "WARNING", last_seen_at: AT });
   const combined = buildPremiumAssets(data, "REAL", NOW)[1].health;
-  assert.equal(combined.label, "AGUARDANDO SALDO E BNB");
-  assert.match(combined.reason, /Spot em BRL.*BNB para taxas/);
+  assert.equal(combined.healthy, false);
+  assert.equal(combined.label, "AGUARDANDO SALDO · BNB BAIXO");
+  assert.match(combined.reason, /Spot em BRL.*BNB para desconto/);
+  data.liveAssetData!.SOL!.alerts.push({ code: "COINOPS_LIVE_SUBMISSION_OUTCOME_UNKNOWN", severity: "CRITICAL", last_seen_at: AT });
+  assert.equal(buildPremiumAssets(data, "REAL", NOW)[1].health.label, "REVISAR LIVE");
 });
 
 test("six residual positions wait for LOT_SIZE without a false TP gap, then confirm dust", () => {

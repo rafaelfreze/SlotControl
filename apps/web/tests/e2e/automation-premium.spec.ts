@@ -1465,11 +1465,11 @@ test("saldo completo expirado não copia um valor como confirmação atual", asy
 for (const width of [390, 1440]) test(`aviso de saldo reconhecido aparece somente na conta em ${width}px`, async ({ page }, testInfo) => {
   const data = automationOperatorFixture();
   const affected = data.operator!.engines.find((engine) => engine.accountId === ACCOUNT_A && engine.symbol === "SOLBRL")!;
-  const bnbHold = width === 390;
-  affected.alerts = [{ code: bnbHold ? "COINOPS_LIVE_BNB_FEE_RESERVE_MISSING" : "COINOPS_LIVE_QUOTE_BALANCE_INSUFFICIENT",
+  const bnbAdvisory = width === 390;
+  affected.alerts = [{ code: bnbAdvisory ? "COINOPS_LIVE_BNB_FEE_RESERVE_MISSING" : "COINOPS_LIVE_QUOTE_BALANCE_INSUFFICIENT",
     severity: "WARNING", at: AUTOMATION_FIXTURE_NOW }];
-  affected.health = { healthy: false, tone: "attention", label: bnbHold ? "AGUARDANDO BNB" : "AGUARDANDO SALDO",
-    reason: bnbHold ? "A reserva de BNB para taxas está abaixo do mínimo." : "O saldo Spot em BRL está abaixo do necessário para a próxima compra." };
+  affected.health = { healthy: bnbAdvisory, tone: "attention", label: bnbAdvisory ? "BNB BAIXO" : "AGUARDANDO SALDO",
+    reason: bnbAdvisory ? "O motor continua operando com as taxas Spot da Binance." : "O saldo Spot em BRL está abaixo do necessário para a próxima compra." };
   affected.activeIssueCount = 1;
   data.operator!.engines = [affected]; data.operator!.accounts = data.operator!.accounts.filter((account) => account.id === ACCOUNT_A);
   const audit = await mount(page, "live", width, 900, data, null, null, null, null, { balances: [], funding: [], unavailable: 1 });

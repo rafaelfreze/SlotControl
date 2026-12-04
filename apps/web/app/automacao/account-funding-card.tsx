@@ -47,7 +47,7 @@ export function AccountFundingCard({ accountName, summaries, engines, loading, e
       : error ? "Não foi possível confirmar o saldo completo nesta consulta. Nenhum valor ausente foi tratado como zero."
         : "A consulta completa ainda não tem evidência disponível."}</p>}
     {known?.some((summary) => summary.bnbStatus === "LOW") ? <p className="px-warning" role="status">
-      Reserva BNB Spot abaixo do guard atual. A reposição é feita pelo proprietário na Binance; não há compra automática.</p> : null}
+      Reserva BNB Spot baixa. A reposição na Binance é opcional para voltar a usar o desconto nas taxas.</p> : null}
     {oldSnapshot ? <p className="px-warning" role="status">Última leitura apresentada apenas como histórico. Atualize antes de informar um valor de reposição.</p> : null}
     <div className="px-funding-actions"><button type="button" className="px-button" onClick={() => { setCopied(null); setOpen(true); }}
       disabled={!known}>Ver detalhes e mensagem para o cliente</button>
@@ -68,7 +68,7 @@ export function AccountFundingCard({ accountName, summaries, engines, loading, e
             ["Caixa ainda necessário · slots + pendências", money(summary.cashRequired, summary.currency)],
             ["Falta para financiar a grade completa", money(summary.deficit, summary.currency)],
             ["Aportes pendentes · ainda não aplicados", money(summary.pending, summary.currency)],
-            ["BNB livre Spot · guard, não estimativa de fees", summary.bnbFree === null ? "Sem confirmação" : `${number(summary.bnbFree, 8)} BNB`],
+            ["BNB livre Spot · desconto nas taxas", summary.bnbFree === null ? "Sem confirmação" : `${number(summary.bnbFree, 8)} BNB`],
           ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
           {summary.status === "INCOMPLETE" ? <p className="px-warning">Evidência incompleta: não é possível afirmar cobertura nem déficit total.</p> : null}
           {summary.bnbStatus === "UNKNOWN" ? <p className="px-warning">Reserva BNB não confirmada nesta leitura.</p> : null}

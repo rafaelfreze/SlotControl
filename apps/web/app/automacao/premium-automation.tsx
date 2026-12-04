@@ -22,7 +22,7 @@ import type { FundingSummary } from "@/lib/execution/account-funding";
 import { clearAutomationReadRecovery } from "./automation-read-recovery";
 import { mergeDisplaySymbolRules, type DisplaySymbolRule } from "./display-symbol-rules";
 import { FUNDING_WARNING_AWARENESS_KEY, fundingWarningFingerprint,
-  readFundingWarningAwareness, updateFundingWarningAwareness } from "./funding-warning-awareness";
+  isBnbFeeAdvisory, readFundingWarningAwareness, updateFundingWarningAwareness } from "./funding-warning-awareness";
 import "./funding-warning-awareness.css";
 import { safeHiddenAccountIds, homeVisibleEngines } from "./account-home-visibility";
 import { AccountPauseHomePanel } from "./account-pause-home-panel";
@@ -419,7 +419,8 @@ export function PremiumAutomation({ view, data: initialData, userLabel, strategy
     (slot) => ({ physicalSlotNumber: slot.number, entryState: slot.state })).map((slot) => ({ model: item, slot })));
   const orders = assets.flatMap((item) => item.orders.map((order) => ({ ...order, asset: item.asset, engineId: item.engineId, account: item.accountDisplayName, symbol: item.symbol, currency: item.currency })));
   const alerts = assets.flatMap((item) => item.alerts.map((alert) => ({ asset: item.asset, engineId: item.engineId, account: item.accountDisplayName, symbol: item.symbol, alert })));
-  const visibleAttentionAssets = assets.filter((item) => item.engineStatus !== "DISABLED" && !displayHealthy(item));
+  const visibleAttentionAssets = assets.filter((item) => item.engineStatus !== "DISABLED"
+    && (!displayHealthy(item) || item.alerts.some(isBnbFeeAdvisory)));
   const changeFundingAwareness = (fingerprints: string[], acknowledge: boolean) => {
     try {
       setFundingAwareness(updateFundingWarningAwareness(window.localStorage, fingerprints, acknowledge));
@@ -464,7 +465,7 @@ const overviewEvents = overview.flatMap(({ env, assets: group }) => group.flatMa
         selectedAccountId={selection.accountId} accountName={accounts.find((account) => account.id === selection.accountId)?.displayName ?? "Conta"}
         engines={engines.filter((engine) => engine.environment === "REAL" && engine.accountId === selection.accountId)}
         preference={data.operator.accountHomePreferences?.find((preference) => preference.accountId === selection.accountId)} /> : null}
-      {!liveHome && !initialHealthLoading && !healthy && !paused && (globalOverCap || visibleAttentionAssets.length > 0) ? <div className="px-alert-banner" role="status">{globalOverCap ? <p><strong>LIMITE GLOBAL EXCEDIDO</strong>Verifique a reconciliação e os limites autorizados.</p> : null}{visibleAttentionAssets.map((item) => {
+      {!liveHome && !initialHealthLoading && !paused && (globalOverCap || visibleAttentionAssets.length > 0) ? <div className="px-alert-banner" role="status">{globalOverCap ? <p><strong>LIMITE GLOBAL EXCEDIDO</strong>Verifique a reconciliação e os limites autorizados.</p> : null}{visibleAttentionAssets.map((item) => {
         const fingerprints = item.alerts.map((alert) => fundingWarningFingerprint(item.engineId, alert))
           .filter((value): value is string => value !== null);
         const known = fingerprints.filter((fingerprint) => acknowledgedFunding.has(fingerprint));

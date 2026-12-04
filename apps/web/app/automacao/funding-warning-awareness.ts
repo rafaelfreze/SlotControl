@@ -3,9 +3,11 @@
 export const FUNDING_WARNING_AWARENESS_KEY = "coinops-funding-warning-awareness-v1";
 export const FUNDING_HOLD_LABEL = {
   quote: "AGUARDANDO SALDO",
-  bnb: "AGUARDANDO BNB",
-  both: "AGUARDANDO SALDO E BNB",
+  bnb: "BNB BAIXO",
+  both: "AGUARDANDO SALDO · BNB BAIXO",
 } as const;
+export const isBnbFeeAdvisory = (alert: { code: string; severity: string }) =>
+  alert.severity === "WARNING" && alert.code === "COINOPS_LIVE_BNB_FEE_RESERVE_MISSING";
 const LIMIT = 200;
 const CODES = new Set(["COINOPS_LIVE_QUOTE_BALANCE_INSUFFICIENT", "COINOPS_LIVE_BNB_FEE_RESERVE_MISSING"]);
 type Warning = { code: string; severity: string; at: string | null };

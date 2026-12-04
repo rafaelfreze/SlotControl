@@ -165,18 +165,12 @@ test("Production transport refuses stale own-open-order snapshot before POST", a
   assert.equal(calls.filter((call) => call.method === "POST").length, 0);
 });
 
-test("BNB reserve guard preserves the strict threshold and requires a price; denial is typed before any POST", async () => {
+test("a BUY uses native Spot fees with zero BNB or an unavailable BNB ticker", async () => {
   for (const config of [{ freeBnb: "0" }, { freeBnb: "0.00001" }, { bnbPriceAvailable: false }]) {
     const { transport, calls } = fixture(config);
-    await assert.rejects(transport.createOwnedOrder(marketIntent(),
-      { allowCreate: true, tradingEnabled: true, killSwitch: false }), error => {
-      assert.ok(error instanceof ExecutorPreDispatchRejection);
-      assert.equal(error.code, "EXECUTOR_BNB_FEE_RESERVE_MISSING");
-      assert.equal(error.status, 503);
-      return true;
-    });
-    assert.equal(transport.orderPostAttempted, false);
-    assert.ok(calls.every(call => call.method === "GET"));
+    await transport.createOwnedOrder(marketIntent(), { allowCreate: true, tradingEnabled: true, killSwitch: false });
+    assert.equal(transport.orderPostAttempted, true);
+    assert.equal(calls.filter(call => call.method === "POST").length, 1);
   }
   const enough = fixture({ freeBnb: "0.00001001" });
   await enough.transport.createOwnedOrder(marketIntent(),

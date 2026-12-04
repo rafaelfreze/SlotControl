@@ -1,6 +1,10 @@
 # CoinOps — relatórios auditáveis (runbook histórico)
 
-Contrato atual v32: inclui `ORPHANED_PARTIAL_RECOVERY_V1`, a autorização
+O contrato v33 registra BNB baixo como aviso e preserva os registros históricos
+de retenção de entradas. As taxas são contabilizadas pelo ativo de comissão
+confirmado em cada fill.
+
+O contrato v32 inclui `ORPHANED_PARTIAL_RECOVERY_V1`, a autorização
 escopada, BUY original parcial, complemento único, fills e TP da mesma operação.
 `ORPHANED_PARTIAL_RECOVERY_AUDIT` distingue evidência persistida completa,
 pendência, fonte incompleta e divergência; não certifica Binance atual.

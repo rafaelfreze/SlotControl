@@ -62,7 +62,7 @@ import { accountExecutionPolicyRequired, reserveAccountOrderDispatch, acknowledg
 import { AccountOrderNotSubmitted } from "./account-order-unsent-proof";
 import { mayAttestUnsentEntry } from "./live-unsent-entry-recovery";
 import { liveQuoteBalanceCheck } from "./live-quote-balance";
-import { liveBnbFeeBalanceCheck } from "./live-bnb-fee-balance";
+import { liveBnbFeeBalanceCheck, liveBnbFeeReserveObservation } from "./live-bnb-fee-balance";
 import { readLiveBnbFeeAlerts } from "./live-bnb-fee-alert-read";
 import { configuredEngineSlotCount, hasCompletePhysicalSlotSet } from "./engine-slot-topology";
 import { withLiveObservationRetryBudget } from "./live-observation-retry-budget";
@@ -624,7 +624,6 @@ async function reconcileOrder(service: Service, run: Run, order: Order,
     if (order.side === "BUY") {
       const slot = rows.slots.find(item => item.id === order.slot_id);
       if (!slot) throw new Error("COINOPS_LIVE_ORDER_SLOT_MISSING");
-      if (await holdEntryForBnbFeeBalance(service, run, slot, state)) return order;
       if (await holdEntryForQuoteBalance(service, run, slot, state,
         order.requested_quote !== null ? amount(order.requested_quote)
           : amount(order.requested_quantity) * amount(order.price))) return order;
@@ -702,7 +701,6 @@ async function reconcileOrder(service: Service, run: Run, order: Order,
         const fresh = await readLiveExecutorState(run);
         const slot = rows.slots.find(item => item.id === order.slot_id);
         if (!slot) throw new Error("COINOPS_LIVE_ORDER_SLOT_MISSING");
-        if (await holdEntryForBnbFeeBalance(service, run, slot, fresh)) return order;
         if (await holdEntryForQuoteBalance(service, run, slot, fresh,
           order.requested_quote !== null ? amount(order.requested_quote)
             : amount(order.requested_quantity) * amount(order.price))) return order;
@@ -1691,43 +1689,40 @@ async function confirmCapitalRefreshes(service: Service, run: Run, ledger: Ledge
   }
 }
 
-async function holdEntryForBnbFeeBalance(service: Service, run: Run, slot: Slot, state: LiveExecutorState) {
-  let evidence: ReturnType<typeof liveBnbFeeBalanceCheck>;
-  try { evidence = liveBnbFeeBalanceCheck(state, run.quote_asset); }
-  catch (error) {
-    if (!(error instanceof LiveReadUnavailable) || error.code !== "COINOPS_LIVE_BNB_FEE_BALANCE_UNAVAILABLE") throw error;
-    await holdTransientExecutorRead(service, run, liveFailureEvidence(error, "OBSERVE_BNB_FEE", run.execution_source ?? "LIVE_CRON"));
-    // Fail closed for this BUY, but keep reconciling resident TP and fills.
-    return "BNB_FEE_READ_HOLD" as const;
-  }
-  const { readKey, alertKey, readCheckpoint, prior } = await readLiveBnbFeeAlerts(service, run);
-  if (readCheckpoint?.resolved_at === null) {
-    const resolved = await service.from("robot_v1_live_alerts").update({ resolved_at: new Date().toISOString() })
-      .eq("trading_engine_id", run.trading_engine_id).eq("exchange_account_id", run.exchange_account_id)
-      .eq("alert_key", readKey).eq("code", "COINOPS_LIVE_BNB_FEE_BALANCE_UNAVAILABLE").is("resolved_at", null);
-    if (resolved.error) throw new Error("COINOPS_LIVE_BNB_FEE_BALANCE_ALERT_RESOLVE_FAILED");
-  }
-  if (!evidence.sufficient) {
-    if (!prior || prior.resolved_at !== null) {
-      await event(service, run, `BNB_FEE_BALANCE_HOLD:${slot.id}:${slot.operation_sequence}:${state.observed_at}`,
-        "ENTRY_BNB_FEE_BALANCE_HOLD", slot.slot_number, evidence);
-      const saved = await service.from("robot_v1_live_alerts").upsert({ ...owned(run), asset: run.asset,
-        alert_key: alertKey, severity: "WARNING", code: "COINOPS_LIVE_BNB_FEE_RESERVE_MISSING",
-        details: { run_id: run.id, slot_number: slot.slot_number, ...evidence },
-        last_seen_at: new Date().toISOString(), resolved_at: null }, { onConflict: "trading_engine_id,alert_key" });
-      if (saved.error) throw new Error("COINOPS_LIVE_BNB_FEE_BALANCE_ALERT_PERSIST_FAILED");
+async function recordEntryBnbFeeAdvisory(service: Service, run: Run, state: LiveExecutorState) {
+  const evidence = liveBnbFeeReserveObservation(state, run.quote_asset);
+  if (!evidence) return;
+  try {
+    const { readKey, alertKey, readCheckpoint, prior } = await readLiveBnbFeeAlerts(service, run);
+    if (readCheckpoint?.resolved_at === null) {
+      const resolved = await service.from("robot_v1_live_alerts").update({ resolved_at: new Date().toISOString() })
+        .eq("trading_engine_id", run.trading_engine_id).eq("exchange_account_id", run.exchange_account_id)
+        .eq("alert_key", readKey).eq("code", "COINOPS_LIVE_BNB_FEE_BALANCE_UNAVAILABLE").is("resolved_at", null);
+      if (resolved.error) throw new Error("COINOPS_LIVE_BNB_FEE_BALANCE_ALERT_RESOLVE_FAILED");
     }
-    return "BNB_FEE_BALANCE_HOLD" as const;
+    if (!evidence.sufficient) {
+      if (!prior || prior.resolved_at !== null) {
+        const saved = await service.from("robot_v1_live_alerts").upsert({ ...owned(run), asset: run.asset,
+          alert_key: alertKey, severity: "WARNING", code: "COINOPS_LIVE_BNB_FEE_RESERVE_MISSING",
+          details: { run_id: run.id, policy: "ADVISORY_ONLY", ...evidence },
+          last_seen_at: new Date().toISOString(), resolved_at: null }, { onConflict: "trading_engine_id,alert_key" });
+        if (saved.error) throw new Error("COINOPS_LIVE_BNB_FEE_BALANCE_ALERT_PERSIST_FAILED");
+        await event(service, run, `BNB_FEE_RESERVE_WARNING:${state.observed_at}`, "ENTRY_BNB_FEE_RESERVE_WARNING", null, evidence);
+      }
+      return;
+    }
+    if (prior?.resolved_at === null) {
+      const resolved = await service.from("robot_v1_live_alerts").update({ resolved_at: new Date().toISOString() })
+        .eq("trading_engine_id", run.trading_engine_id).eq("exchange_account_id", run.exchange_account_id)
+        .eq("alert_key", alertKey).eq("code", "COINOPS_LIVE_BNB_FEE_RESERVE_MISSING").is("resolved_at", null);
+      if (resolved.error) throw new Error("COINOPS_LIVE_BNB_FEE_BALANCE_ALERT_RESOLVE_FAILED");
+      await event(service, run, `BNB_FEE_BALANCE_AVAILABLE:${state.observed_at}`,
+        "ENTRY_BNB_FEE_BALANCE_AVAILABLE", null, evidence);
+    }
+  } catch {
+    // A diagnostic write cannot prevent funding, order reconciliation, or a BUY.
+    console.warn(JSON.stringify({ event: "COINOPS_LIVE_BNB_ADVISORY_UNAVAILABLE", engineId: run.trading_engine_id }));
   }
-  if (prior?.resolved_at === null) {
-    const resolved = await service.from("robot_v1_live_alerts").update({ resolved_at: new Date().toISOString() })
-      .eq("trading_engine_id", run.trading_engine_id).eq("exchange_account_id", run.exchange_account_id)
-      .eq("alert_key", alertKey).eq("code", "COINOPS_LIVE_BNB_FEE_RESERVE_MISSING").is("resolved_at", null);
-    if (resolved.error) throw new Error("COINOPS_LIVE_BNB_FEE_BALANCE_ALERT_RESOLVE_FAILED");
-    await event(service, run, `BNB_FEE_BALANCE_AVAILABLE:${slot.id}:${slot.operation_sequence}:${state.observed_at}`,
-      "ENTRY_BNB_FEE_BALANCE_AVAILABLE", slot.slot_number, evidence);
-  }
-  return null;
 }
 
 async function preparedEntryHasReleasedReceipt(service: Service, run: Run, order: Order) {
@@ -1861,6 +1856,7 @@ async function armNextEntry(service: Service, run: Run, ledger: Ledger,
   const entryExecutor = await loadLiveEngineExecutorStatus(run);
   if (entryExecutor.gate !== "LIVE_EXECUTOR_ACTIVE")
     return "EXECUTOR_NOT_ACTIVE";
+  await recordEntryBnbFeeAdvisory(service, run, state);
   const globalCap = await quoteCap(service, run);
   const deployed = await exposure(service, run);
   const spendable = (balance: number, reclaimed = 0) => Math.max(0, Math.min(balance,
@@ -1885,8 +1881,6 @@ async function armNextEntry(service: Service, run: Run, ledger: Ledger,
     const account = ledger.accounts.find((item) => item.slot_number === selected.slot_number)!;
     const quote = Number(spendable(amount(account.balance_brl)).toFixed(8));
     if (quote < state.filters.minNotional) return "CAPACITY_HOLD";
-    const feeHold = await holdEntryForBnbFeeBalance(service, run, selected, state);
-    if (feeHold) return feeHold;
     if (await holdEntryForQuoteBalance(service, run, selected, state, quote)) return "QUOTE_BALANCE_HOLD";
     const selectedStatus = ranks.get(selected.slot_number)!;
     const decision = planStrategyInitialEntry(context(run),
@@ -1908,8 +1902,6 @@ async function armNextEntry(service: Service, run: Run, ledger: Ledger,
     // The reconciler verified/released the exact unsent receipt under lease.
     // Keep its identity and continue TP/fill reconciliation while cash is absent.
     if (activeSlot && await preparedEntryHasReleasedReceipt(service, run, active)) {
-      const feeHold = await holdEntryForBnbFeeBalance(service, run, activeSlot, state);
-      if (feeHold) return feeHold;
       if (await holdEntryForQuoteBalance(service, run, activeSlot, state,
         active.requested_quote !== null ? amount(active.requested_quote)
           : amount(active.requested_quantity) * amount(active.price))) return "QUOTE_BALANCE_HOLD";
@@ -1988,8 +1980,6 @@ async function armNextEntry(service: Service, run: Run, ledger: Ledger,
     }
     if(spendable(balance,reclaimed)+1e-8<quote||!state.execution_caps
       || state.execution_caps.max_order+1e-8<quote)return "CAPACITY_HOLD";
-    const feeHold=await holdEntryForBnbFeeBalance(service,run,selected,state);
-    if(feeHold)return feeHold;
     if(await holdEntryForQuoteBalance(service,run,selected,state,quote,
       active?.status==="NEW"&&observedActive?reclaimed:0))return "QUOTE_BALANCE_HOLD";
     await event(service,run,`MARKET_ENTRY_REQUESTED:${marketPlan.decision.decision_id}`,"MARKET_ENTRY_REQUESTED",
@@ -2035,18 +2025,12 @@ async function armNextEntry(service: Service, run: Run, ledger: Ledger,
     // This never borrows another slot's balance and never cancels for an
     // unaffordable/min-notional-invalid replacement.
     const desired = allocation.assignments.find(a => a.id === allocation.nextCandidateId);
-    if (!desired && activeSlot && allocation.requiresResidentCancel) {
-      const feeHold=await holdEntryForBnbFeeBalance(service,run,activeSlot,state);
-      if(feeHold)return feeHold;
-    }
     if (desired) {
       const selected = ledger.slots.find(s => s.id === desired.id)!;
       const balance = amount(ledger.accounts.find(a => a.slot_number === selected.slot_number)!.balance_brl);
       const quantity = floorStep(spendable(balance, reclaimed) / desired.price, state.filters.quantityStep);
       if (quantity < state.filters.minQuantity || quantity > state.filters.maxQuantity
         || quantity * desired.price < state.filters.minNotional) return "PRIORITY_SIZING_HOLD";
-      const feeHold = await holdEntryForBnbFeeBalance(service, run, selected, state);
-      if (feeHold) return feeHold;
       if (await holdEntryForQuoteBalance(service, run, selected, state, quantity * desired.price,
         active?.status === "NEW" && observedActive ? reclaimed : 0)) return "QUOTE_BALANCE_HOLD";
     }
@@ -2127,8 +2111,6 @@ async function armNextEntry(service: Service, run: Run, ledger: Ledger,
   // Locked quote is not cash; reclaim only the exact verified own unfilled BUY.
   const verifiedReclaim = active?.status === "NEW" && observedActive && amount(active.executed_quantity) === 0
     ? reclaimed : 0;
-  const feeHold = await holdEntryForBnbFeeBalance(service, run, selected, state);
-  if (feeHold) return feeHold;
   if (await holdEntryForQuoteBalance(service, run, selected, state,
     quantity * amount(selected.target_buy_price), verifiedReclaim)) return "QUOTE_BALANCE_HOLD";
   await persistStrategyDecision(service, owned(run), "REAL", planned.decision,
@@ -2516,8 +2498,7 @@ export async function authorizePartialEntryRecovery(runId:string,slotNumber:numb
     const incident=await verifyPartialRecoverySource(service,run,ledger,state,slot,source);
     const account=ledger.accounts.find(a=>a.slot_number===slotNumber)!;
     const quote=minimalPartialRecoveryQuote(state.price.price,state.filters.minNotional,state.filters.quantityStep);
-    if(amount(slot.position_committed_brl)+quote>amount(account.balance_brl)
-      ||!liveBnbFeeBalanceCheck(state,run.quote_asset).sufficient)throw Error("COINOPS_PARTIAL_RECOVERY_FUNDING_UNPROVEN");
+    if(amount(slot.position_committed_brl)+quote>amount(account.balance_brl))throw Error("COINOPS_PARTIAL_RECOVERY_FUNDING_UNPROVEN");
     const rates=strategyRatesForOrder(source,run),key=`PARTIAL_ENTRY_RECOVERY_REQUESTED:${slot.id}:${operationSequence}`;
     const proof:PartialEntryRecovery={policy:PARTIAL_ENTRY_RECOVERY_POLICY,run_id:run.id,engine_id:run.trading_engine_id,
       slot_id:slot.id,slot_number:slotNumber,operation_sequence:operationSequence,source_order_id:source.id,
@@ -2557,8 +2538,7 @@ async function progressPartialEntryRecovery(service:Service,run:Run,ledger:Ledge
     ||Date.now()-Date.parse(auth.authorized_at)>30*60_000)throw Error("COINOPS_PARTIAL_RECOVERY_AUTHORIZATION_UNPROVEN");
   const health=await loadLiveEngineExecutorStatus(run);
   if(health.health?.partial_entry_recovery_protocol!==1)throw Error("COINOPS_PARTIAL_RECOVERY_PROTOCOL_UNAVAILABLE");
-  if(await holdEntryForBnbFeeBalance(service,run,slot,state)
-    ||await holdEntryForQuoteBalance(service,run,slot,state,auth.quote))return false;
+  if(await holdEntryForQuoteBalance(service,run,slot,state,auth.quote))return false;
   const decision=planPartialEntryRecovery(context(run),auth);
   await persistStrategyDecision(service,owned(run),"REAL",decision,slot.operation_sequence);
   const revision=Math.max(0,...ledger.orders.filter(o=>o.slot_id===slot.id&&o.side==="BUY").map(o=>o.revision))+1;
@@ -3285,7 +3265,7 @@ export async function resumeLiveRun(runId: string, userId: string, asset: V1Asse
     const bnbFeeReadRecovery = recoveryIncident?.details?.root_code === "COINOPS_LIVE_BNB_FEE_BALANCE_UNAVAILABLE";
     // Protection agreement does not prove that the BUY-only fee observation
     // recovered. Unknown fees cannot reopen a gate and immediately flap it.
-    // A known shortage may resume safely into the normal fee-balance HOLD.
+    // A known shortage can resume with a fee advisory and ordinary Spot commissions.
     if (bnbFeeReadRecovery) liveBnbFeeBalanceCheck(state, run.quote_asset);
     const permissionProof = recoveryIncident && isPermissionStateReadRecovery(recoveryIncident.code, recoveryIncident.details)
       ? await assertSettledPermissionReadRecovery(service, run, recoveryIncident, ledger, state) : undefined;
