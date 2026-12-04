@@ -56,3 +56,17 @@ test("intentional protected pause remains selectable without converting critical
   assert.equal(accountOptions([account], [{ ...paused, entryPauseProtected: false,
     health: { ...paused.health, label: "REVISAR LIVE" } }])[0].state, "CRITICAL");
 });
+
+test("archived gates never color active siblings red; live alerts still determine the badge", () => {
+  const [account] = accounts(1);
+  const archived = engine(account.id, { engineId: "archived", symbol: "BTCBRL",
+    engineStatus: "DISABLED", killSwitch: true, activeIssueCount: 1 });
+  const active = engine(account.id);
+  const result = accountOptions([account], [archived, active])[0];
+  assert.equal(result.state, "OPERATIONAL");
+  assert.equal(searchAccountOptions([result], "BTCBRL").length, 1);
+  assert.equal(accountOptions([account], [archived])[0].state, "INACTIVE");
+  assert.equal(accountOptions([account], [archived, { ...active, activeIssueCount: 1 }])[0].state, "ALERT");
+  assert.equal(accountOptions([account], [archived, { ...active, killSwitch: true }])[0].state, "CRITICAL");
+  assert.equal(accountOptions([{ ...account, killSwitch: true }], [archived, active])[0].state, "CRITICAL");
+});

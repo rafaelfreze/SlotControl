@@ -21,8 +21,11 @@ export function accountOptions(accounts: PremiumAccount[], engines: PremiumEngin
     byAccount.set(engine.accountId, rows);
   }
   return accounts.map((account) => {
-    const rows = byAccount.get(account.id) ?? [];
-    const markets = [...new Set(rows.map((row) => row.symbol))];
+    const history = byAccount.get(account.id) ?? [];
+    const markets = [...new Set(history.map((row) => row.symbol))];
+    // Retired motors keep their last safety gate in the ledger but no longer
+    // contribute to the operational state of the account.
+    const rows = history.filter((row) => row.engineStatus !== "DISABLED");
     const protectedPause = rows.length > 0 && rows.every((row) => row.entryPauseProtected === true);
     const blocked = account.killSwitch || rows.some((row) => row.entryPauseProtected !== true && (row.killSwitch
       || /BLOCKED|CRITICAL|PROTECTED|PROTEGIDO/i.test(`${row.engineStatus} ${row.health.label}`)));
