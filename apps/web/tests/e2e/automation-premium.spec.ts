@@ -632,8 +632,8 @@ async function screenshot(page: Page, testInfo: TestInfo, name: string) {
   )));
 }
 
-test("mobile fixa apenas logo e LIVE; filtros, abas e saúde rolam sem barra inferior", async ({ page }, testInfo) => {
-  const audit = await mount(page, "live", 390, 844);
+test("mobile fixa apenas logo e LIVE; filtros e abas rolam sem barra de diagnóstico na inicial", async ({ page }, testInfo) => {
+  const audit = await mount(page, "live", 390, 500, automationOperatorFixture());
   const topbar = page.locator(".px-topbar");
   await expect(topbar).toBeVisible();
   const safeAreaCover = await topbar.evaluate((element) => {
@@ -645,19 +645,17 @@ test("mobile fixa apenas logo e LIVE; filtros, abas e saúde rolam sem barra inf
   await page.screenshot({ path: testInfo.outputPath("mobile-logo-fixa-topo.png") });
   const before = await topbar.boundingBox();
   await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-  await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(300);
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(120);
   const after = await topbar.boundingBox();
   expect(Math.abs(after!.y - before!.y)).toBeLessThanOrEqual(1);
-  for (const selector of [".px-context-bar", ".px-toolbar", ".px-mobile-health-strip"]) {
+  for (const selector of [".px-context-bar", ".px-toolbar"]) {
     const box = await page.locator(selector).boundingBox();
     expect(box!.y + box!.height).toBeLessThan(0);
   }
   await expect(topbar.getByText("CoinOps")).toBeVisible();
   await expect(topbar.getByText("LIVE", { exact: true })).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("mobile-logo-fixa-scroll.png") });
-  await expect(page.getByLabel("Saúde da operação Live")).toContainText("Executor ONLINE");
-  await expect(page.getByLabel("Saúde da operação Live")).toContainText("Binance CONECTADA");
-  await expect(page.getByLabel("Saúde da operação Live")).toContainText("Estratégia ATIVA");
+  await expect(page.getByLabel("Saúde da operação Live")).toHaveCount(0);
   await noSideEffects(page, audit);
 });
 
@@ -796,7 +794,7 @@ for (const width of [360, 390, 430, 1024, 1280, 1440, 1920]) {
     await expect(trigger).toBeFocused();
     await expect(trigger).toHaveAttribute("aria-expanded", "false");
     await trigger.click();
-    await page.getByRole("heading", { name: "Sistema Operacional", exact: true }).click();
+    await page.getByRole("heading", { name: "BINANCE", exact: true }).click();
     await expect(navigation).not.toBeVisible();
     await trigger.click();
     await links.filter({ hasText: "Automação" }).click();
@@ -979,9 +977,9 @@ test("ciclo ACTIVE não apresenta LIVE verde quando o executor está sem saúde"
     data.livePreparation!.executor.health!.healthy = false;
     data.livePreparation!.executor.gate = "ATTENTION";
     const audit = await mount(page, view, 390, 844, data);
-    await expect(page.locator(".px-live")).toHaveText("LIVE · ATENÇÃO");
+    await expect(page.locator(".px-live")).toHaveText("LIVE");
     await expect(page.locator(".px-live")).not.toHaveClass(/is-live/);
-    await expect(page.locator(".px-alert-banner")).toBeVisible();
+    await expect(page.locator(".px-alert-banner")).toHaveCount(0);
     await noSideEffects(page, audit);
   }
 });
@@ -1066,9 +1064,9 @@ test("infraestrutura resume executores em linhas expansíveis no mobile e deskto
     heartbeatAt: AUTOMATION_FIXTURE_NOW, observedAt: AUTOMATION_FIXTURE_NOW, reservedWeight: 0, canAddEngine: false,
     canAddTwoEngineAccount: false, warningsMuted: true, alerts: [] };
   const audit = await mount(page, "live", 320, 844, automationOperatorFixture(), { shards: [
-    { ...base, id: "executor-01", state: "CAPACITY_LIMIT", egressIp: "46.101.104.48",
-      accountCount: 4, engineCount: 7 },
-    { ...base, id: "executor-02", state: "WARNING", egressIp: "192.0.2.2",
+    { ...base, id: "executor-01", state: "OBSERVE", egressIp: "46.101.104.48",
+      accountCount: 4, engineCount: 7, canAddEngine: true },
+    { ...base, id: "executor-02", state: "OBSERVE", egressIp: "192.0.2.2",
       accountCount: 2, engineCount: 2, canAddEngine: true, warningsMuted: false },
   ] });
   await expect(page.locator(".px-capacity-shard")).toHaveCount(2);
@@ -1113,7 +1111,7 @@ test("capacity admission exposes exact math and reserve without overflow or live
   const shard = { id: "executor-02", state: "OBSERVE", action: "NONE", binanceWeightCurrent: 2100,
     binanceWeightAverage: 2400, binanceWeightPeak: 5100, binanceLimit: 6000, binancePercent: 40,
     cpuPercent: 2.5, ramUsedMb: 149, schedulerBacklog: 0, reconciliationAgeMs: 26000,
-    egressIp: "192.0.2.2", heartbeatAt: AUTOMATION_FIXTURE_NOW, reservedWeight: 0,
+    egressIp: "192.0.2.2", heartbeatAt: AUTOMATION_FIXTURE_NOW, observedAt: AUTOMATION_FIXTURE_NOW, reservedWeight: 0,
     accountCount: 6, engineCount: 6, canAddEngine: true, canAddTwoEngineAccount: false,
     warningsMuted: false, alerts: [], admission, dualEngineAdmission: { ...admission,
       code: "CAPACITY_REQUIRED", reason: "SUSTAINED_PROJECTION_ABOVE_ADMISSION_LIMIT",
@@ -1191,7 +1189,7 @@ test("executor tem texto legível e linha inteira clicável por mouse toque e te
   await noSideEffects(page, audit);
 });
 
-test("healthy executor with a forming admission window explains temporary denial without a full-capacity claim", async ({ page }) => {
+test("janela de admissão em formação não exibe o card de executores na inicial", async ({ page }) => {
   const admission = { code: "CAPACITY_UNKNOWN", reason: "CAPACITY_TELEMETRY_MISSING_OR_STALE",
     projected_weight: 1572, projected_percent: 26.2, admission_limit_weight: 3900,
     recovery_headroom_weight: 2100, remaining_weight: 2328, observed_weight: 672,
@@ -1210,19 +1208,10 @@ test("healthy executor with a forming admission window explains temporary denial
     cpuPercent: 1, ramUsedMb: 136, schedulerBacklog: 0, reconciliationAgeMs: 24000,
     reservedWeight: 0, egressIp: "192.0.2.3", warningsMuted: false, admission, dualEngineAdmission: admission };
   const audit = await mount(page, "live", 390, 844, automationOperatorFixture(), { shards: [shard] });
-  const badge = page.locator("#infra-executor-03 .px-capacity-availability");
-  await expect(badge).toHaveText("+1 NÃO");
-  await expect(badge).toHaveAttribute("title", /validação da telemetria\/janela pendente; 14\/15 amostras reais/);
-  await badge.click();
-  const details = page.locator("#infra-details-executor-03");
-  await expect(details).toContainText("Amostras Binance 14/15 · janela em formação");
-  await expect(details).toContainText("600s de estabilidade");
-  await expect(details).not.toContainText("Sem espaço");
-  await expect(details).not.toContainText("Capacidade atingida");
   for (const width of [390, 1440]) {
     await page.setViewportSize({ width, height: 900 });
+    await expect(page.locator("#coinops-infrastructure")).toHaveCount(0);
     expect((await geometry(page)).overflow).toBe(0);
-    await expect(badge).toHaveText("+1 NÃO");
   }
   await noSideEffects(page, audit);
 });
@@ -1279,38 +1268,35 @@ test("desktop inicial alinha seletores, mostra espaço disponível e reúne moni
   await noSideEffects(page, audit);
 });
 
-test("desktop inicial prioriza falha à esquerda e mantém detalhes e mobile acessíveis", async ({ page }, testInfo) => {
+test("Watchdog crítico permanece visível sem vagas de executor", async ({ page }, testInfo) => {
   const healthy = { id: "executor-01", state: "HEALTHY", action: "NONE", accountCount: 4, engineCount: 7,
     observedAt: AUTOMATION_FIXTURE_NOW, heartbeatAt: AUTOMATION_FIXTURE_NOW, alerts: [],
     binanceWeightCurrent: 1800, binanceWeightAverage: 1800, binanceWeightPeak: 2400, binanceLimit: 6000,
     binancePercent: 30, cpuPercent: 2, ramUsedMb: 150, schedulerBacklog: 0, reconciliationAgeMs: 20000,
-    egressIp: "192.0.2.1", reservedWeight: 0, canAddEngine: true, canAddTwoEngineAccount: true };
+    egressIp: "192.0.2.1", reservedWeight: 0, canAddEngine: false, canAddTwoEngineAccount: false };
   const audit = await mount(page, "live", 1440, 900, automationOperatorFixture(), { shards: [healthy,
     { ...healthy, id: "executor-02", state: "OFFLINE", heartbeatAt: null, accountCount: 6, engineCount: 6 },
-  ] });
-  await expect(page.locator(".px-capacity-shard")).toHaveCount(2);
-  await expect(page.locator(".px-capacity-shard").first()).toHaveAttribute("id", "infra-executor-02");
-  await expect(page.locator("#infra-executor-02")).toContainText("OFFLINE");
-  const executor = await page.locator("#coinops-infrastructure").boundingBox();
-  const coin = await page.locator(".px-market-chart").first().boundingBox();
-  expect(executor?.y).toBe(coin?.y);
-  expect(executor?.height).toBe(coin?.height);
-  expect(Math.abs((executor?.width ?? 0) - (coin?.width ?? 0))).toBeLessThan(8);
-  await expect(page.locator(".px-watchdog")).toHaveAttribute("data-status", "INDISPONÍVEL");
-  await screenshot(page, testInfo, "desktop-attention-only");
-  await page.locator("#infra-executor-02 .px-capacity-expand").click();
-  await expect(page.locator("#infra-details-executor-02")).toBeVisible();
-  for (const width of [320, 390, 1024]) {
+  ] }, null, {
+    status: "ATTENTION", checkedAt: AUTOMATION_FIXTURE_NOW, activeCriticalAlerts: 1,
+    engines: { healthy: 7, recovering: 0, blocked: 0, stale: 6 },
+    executors: { healthy: 1, total: 2 }, lastIncident: null, autoRecoveries24h: 0,
+    blockingIncidents: [{ id: "incident-2", engineId: null, shardId: "executor-02",
+      market: null, code: "EXECUTOR_OFFLINE", validUntil: Date.parse(AUTOMATION_FIXTURE_NOW) + 120_000 }],
+  });
+  for (const width of [320, 390, 1440]) {
     await page.setViewportSize({ width, height: 900 });
+    await expect(page.locator("#coinops-infrastructure")).toHaveCount(0);
+    await expect(page.locator(".px-alert-banner")).toHaveCount(0);
+    await expect(page.getByRole("alert").filter({ hasText: "Executor 02" })).toBeVisible();
+    await expect(page.locator(".px-watchdog-summary")).toContainText("BLOQUEIO CRÍTICO");
     expect((await geometry(page)).overflow).toBe(0);
-    await expect(page.locator("#infra-details-executor-02")).toBeVisible();
   }
-  await page.keyboard.press("Escape");
+  await screenshot(page, testInfo, "home-watchdog-critical");
   const topBeforeWatchdog = await page.locator(".px-overview-top").boundingBox();
   const watchdogButton = page.locator(".px-watchdog-summary");
   await watchdogButton.click();
-  await expect(page.getByRole("dialog", { name: "Watchdog · INDISPONÍVEL", exact: true })).toBeVisible();
-  await expect(page.locator(".px-watchdog-details")).toContainText("indisponível");
+  await expect(page.getByRole("dialog", { name: "Watchdog · ATTENTION", exact: true })).toBeVisible();
+  await expect(page.locator(".px-watchdog-details")).toContainText("Alertas críticos pendentes: 1");
   expect(await page.locator(".px-overview-top").boundingBox()).toEqual(topBeforeWatchdog);
   await page.getByRole("dialog").getByRole("button", { name: "Fechar", exact: true }).click();
   await expect(watchdogButton).toBeFocused();
@@ -1318,7 +1304,7 @@ test("desktop inicial prioriza falha à esquerda e mantém detalhes e mobile ace
   await noSideEffects(page, audit);
 });
 
-test("desktop inicial não oculta telemetria ausente nem transforma OBSERVE em falha", async ({ page }) => {
+test("desktop inicial oculta executor sem telemetria e admite OBSERVE certificado", async ({ page }) => {
   const base = { action: "NONE", observedAt: AUTOMATION_FIXTURE_NOW, heartbeatAt: AUTOMATION_FIXTURE_NOW,
     accountCount: 0, engineCount: 0, alerts: [], canAddEngine: true, canAddTwoEngineAccount: false };
   const audit = await mount(page, "live", 1440, 900, automationOperatorFixture(), { shards: [
@@ -1326,9 +1312,9 @@ test("desktop inicial não oculta telemetria ausente nem transforma OBSERVE em f
     { ...base, id: "executor-04", state: "HEALTHY", observedAt: null },
   ] });
   await expect(page.locator("#infra-executor-03")).toHaveCount(1);
-  await expect(page.locator(".px-capacity-shard")).toHaveCount(2);
-  await expect(page.locator(".px-capacity-shard").first()).toHaveAttribute("id", "infra-executor-04");
-  await expect(page.locator("#infra-executor-04 .px-capacity-availability")).toHaveText("Verificar");
+  await expect(page.locator(".px-capacity-shard")).toHaveCount(1);
+  await expect(page.locator("#infra-executor-03 .px-capacity-availability")).toHaveText("+1 SIM");
+  await expect(page.locator("#infra-executor-04")).toHaveCount(0);
   expect((await geometry(page)).overflow).toBe(0);
   await noSideEffects(page, audit);
 });
@@ -1341,12 +1327,13 @@ test("home compacta limita cinco executores e trinta contas por lote", async ({ 
   });
   const base = { state: "HEALTHY", action: "NONE", accountCount: 0, engineCount: 0,
     observedAt: AUTOMATION_FIXTURE_NOW, heartbeatAt: AUTOMATION_FIXTURE_NOW, alerts: [],
-    canAddEngine: false, canAddTwoEngineAccount: false };
+    canAddEngine: true, canAddTwoEngineAccount: false };
   const shards = Array.from({ length: 8 }, (_, index) => ({ ...base, id: `executor-0${index + 1}` }));
   shards[7].state = "OFFLINE";
+  shards[7].canAddEngine = false;
   const audit = await mount(page, "live", 1920, 1080, data, { shards });
   await expect(page.locator(".px-capacity-shard")).toHaveCount(5);
-  await expect(page.locator(".px-capacity-shard").first()).toHaveAttribute("id", "infra-executor-08");
+  await expect(page.locator(".px-capacity-shard").first()).toHaveAttribute("id", "infra-executor-01");
   await expect(page.locator(".px-account-grid--list .px-account-card")).toHaveCount(30);
   for (const [width, columns] of [[1920, 10], [1440, 8], [760, 4], [390, 2], [320, 2]]) {
     await page.setViewportSize({ width, height: 1080 });
@@ -1486,29 +1473,28 @@ for (const width of [390, 1440]) test(`aviso de saldo reconhecido aparece soment
   affected.activeIssueCount = 1;
   data.operator!.engines = [affected]; data.operator!.accounts = data.operator!.accounts.filter((account) => account.id === ACCOUNT_A);
   const audit = await mount(page, "live", width, 900, data, null, null, null, null, { balances: [], funding: [], unavailable: 1 });
-  const ack = page.getByRole("button", { name: "Já avisei a pessoa · ocultar aviso · Rafael Demo · SOLBRL", exact: true });
-  await expect(page.locator(".px-alert-banner")).toContainText(affected.health.label);
-  await expect(ack).toBeVisible();
-  await ack.click();
+  const ack = page.getByRole("button", { name: "Já avisei a pessoa · Rafael Demo · SOLBRL", exact: true });
   await expect(page.locator(".px-alert-banner")).toHaveCount(0);
-  await expect(page.getByText("Aviso conhecido", { exact: true })).toHaveCount(0);
+  await expect(ack).toHaveCount(0);
   await expect(page.locator(".px-live")).not.toContainText("ATENÇÃO");
-  await expect(page.locator(".px-account-card .px-badge")).toHaveText("OPERACIONAL");
   await page.locator(".px-account-card").click();
   await expect(page.locator(".px-alert-banner")).toContainText(affected.health.label);
+  await ack.click();
   await expect(page.getByText("Aviso reconhecido neste navegador.", { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Reexibir aviso no início", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Desfazer confirmação", exact: true })).toBeVisible();
   await screenshot(page, testInfo, `funding-awareness-${width}`);
   expect((await geometry(page)).overflow).toBe(0);
   await noSideEffects(page, audit);
   const same = await mount(page, "live", width, 900, data, null, null, null, null, { balances: [], funding: [], unavailable: 1 });
   await expect(page.locator(".px-alert-banner")).toHaveCount(0);
   await page.locator(".px-account-card").click();
-  await page.getByRole("button", { name: "Reexibir aviso no início", exact: true }).click();
+  await page.getByRole("button", { name: "Desfazer confirmação", exact: true }).click();
   await expect(ack).toBeVisible();
   await ack.click();
   affected.alerts[0].at = new Date(Date.parse(AUTOMATION_FIXTURE_NOW) + 60_000).toISOString();
   const next = await mount(page, "live", width, 900, data, null, null, null, null, { balances: [], funding: [], unavailable: 1 });
+  await expect(page.locator(".px-alert-banner")).toHaveCount(0);
+  await page.locator(".px-account-card").click();
   await expect(ack).toBeVisible();
   await noSideEffects(page, same); await noSideEffects(page, next);
 });
@@ -1522,13 +1508,16 @@ test("ciente do saldo nunca oculta incidente crítico ou leitura desconhecida", 
   affected.activeIssueCount = 2;
   data.operator!.engines = [affected];
   const audit = await mount(page, "live", 390, 900, data, null, null, null, null, { balances: [], funding: [], unavailable: 1 });
-  await page.getByRole("button", { name: "Já avisei a pessoa · ocultar aviso · Rafael Demo · SOLBRL", exact: true }).click();
+  await expect(page.locator(".px-alert-banner")).toHaveCount(0);
+  await page.getByRole("button", { name: /Abrir conta/ }).filter({ hasText: "Rafael Demo" }).click();
+  await page.getByRole("button", { name: "Já avisei a pessoa · Rafael Demo · SOLBRL", exact: true }).click();
   await expect(page.locator(".px-alert-banner")).toContainText("COINOPS_LIVE_SUBMISSION_OUTCOME_UNKNOWN");
   await expect(page.locator(".px-live")).toContainText("ATENÇÃO");
   await noSideEffects(page, audit);
   affected.alerts = [{ code: "COINOPS_LIVE_BNB_FEE_BALANCE_UNAVAILABLE", severity: "WARNING", at: AUTOMATION_FIXTURE_NOW }];
   affected.health.reason = "COINOPS_LIVE_BNB_FEE_BALANCE_UNAVAILABLE"; affected.activeIssueCount = 1;
   const read = await mount(page, "live", 390, 900, data, null, null, null, null, { balances: [], funding: [], unavailable: 1 });
+  await page.getByRole("button", { name: /Abrir conta/ }).filter({ hasText: "Rafael Demo" }).click();
   await expect(page.getByRole("button", { name: /Já avisei a pessoa/ })).toHaveCount(0);
   await expect(page.locator(".px-alert-banner")).toContainText("COINOPS_LIVE_BNB_FEE_BALANCE_UNAVAILABLE");
   await noSideEffects(page, read);
@@ -1575,7 +1564,7 @@ for (const width of [390, 1440]) test(`pausa protegida oculta conta na Home mas 
   await noSideEffects(page, audit);
 });
 
-test("pausa oculta nunca esconde TP sem proteção, ownership ambíguo ou leitura stale", async ({ page }) => {
+test("pausa oculta mantém a conta acessível quando a proteção fica incerta", async ({ page }) => {
   for (const reason of ["TP ausente", "COINOPS_LIVE_SUBMISSION_OUTCOME_UNKNOWN", "Reconciliação stale"]) {
     const data = automationOperatorFixture();
     data.operator!.engines = data.operator!.engines.filter((engine) => engine.accountId === ACCOUNT_A && engine.symbol === "SOLBRL");
@@ -1583,7 +1572,10 @@ test("pausa oculta nunca esconde TP sem proteção, ownership ambíguo ou leitur
     engine.health = { healthy: false, tone: "error", label: "REVISAR LIVE", reason }; engine.activeIssueCount = 1;
     data.operator!.accountHomePreferences = [{ accountId: ACCOUNT_A, hidden: true, updatedAt: AUTOMATION_FIXTURE_NOW }];
     const audit = await mount(page, "live", 390, 900, data);
-    await expect(page.locator(".px-account-card").filter({ hasText: "Rafael Demo" })).toBeVisible();
+    const account = page.locator(".px-account-card").filter({ hasText: "Rafael Demo" });
+    await expect(account).toBeVisible();
+    await expect(page.locator(".px-alert-banner")).toHaveCount(0);
+    await account.click();
     await expect(page.locator(".px-alert-banner")).toContainText(reason);
     await expect(page.locator(".px-live")).toContainText("ATENÇÃO"); await noSideEffects(page, audit);
   }

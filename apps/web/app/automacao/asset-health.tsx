@@ -108,29 +108,30 @@ export function displayedBinanceHealthStatus(snapshot: AssetHealthDashboard["bin
 }
 
 export function BinanceHealthCard() {
-  const { dashboard, now, loading, open } = useContext(Context);
+  const { dashboard, now, open } = useContext(Context);
   const snapshot = dashboard?.binance;
   const status = displayedBinanceHealthStatus(snapshot, now);
+  const healthy = status === "HEALTHY";
   return <article className="px-panel px-market-chart px-binance-chart">
     <header><span className="px-binance-mark" aria-hidden="true">◆</span><div><h3>BINANCE</h3><strong>Exchange</strong></div></header>
-    <p className="px-binance-summary">{snapshot && status !== "INSUFFICIENT_DATA" ? "Spot público observado · sem efeito nas ordens" : "Aguardando evidência server-side"}</p>
-    <button type="button" className={`ah-badge ah-tone-${status.toLowerCase()}`} onClick={() => open("BINANCE")}
-      aria-label={`Saúde da Binance: ${snapshot ? binanceLabels[status] : loading ? "carregando" : "dados insuficientes"}. Ver análise.`}
+    <p className="px-binance-summary">Monitoramento da Binance Spot</p>
+    <button type="button" className={`ah-badge ah-tone-${healthy ? "healthy" : "insufficient_data"}`} onClick={() => open("BINANCE")}
+      aria-label={`Saúde da Binance${healthy ? ": SAUDÁVEL." : "."} Ver análise.`}
       aria-haspopup="dialog" title="Abrir Saúde da Binance">
-      <span><i aria-hidden="true" /><span><span className="ah-badge-label-full">Saúde da Binance · </span><strong>{snapshot ? binanceLabels[status] : loading ? "CARREGANDO" : "DADOS INSUFICIENTES"}</strong></span><span className="ah-badge-chevron" aria-hidden="true">›</span></span>
+      <span><i aria-hidden="true" /><span><span className="ah-badge-label-full">Saúde da Binance · </span><strong>{healthy ? "SAUDÁVEL" : "VER ANÁLISE"}</strong></span><span className="ah-badge-chevron" aria-hidden="true">›</span></span>
       <small>{assetHealthAge(snapshot?.evaluatedAt, now)}</small>
     </button>
   </article>;
 }
 
 export function AssetHealthBadge({ asset }: { asset: AssetHealthAsset }) {
-  const { dashboard, now, loading, open } = useContext(Context);
+  const { dashboard, now, open } = useContext(Context);
   const snapshot = dashboard?.assets[asset];
-  const status = displayedAssetHealthStatus(snapshot, now);
-  return <button type="button" className={`ah-badge ah-tone-${status.toLowerCase()}`} onClick={() => open(asset)}
-    aria-label={`Saúde do ativo ${names[asset]}: ${snapshot ? statusLabels[status] : loading ? "carregando" : "dados insuficientes"}. Ver análise.`}
+  const healthy = displayedAssetHealthStatus(snapshot, now) === "HEALTHY";
+  return <button type="button" className={`ah-badge ah-tone-${healthy ? "healthy" : "insufficient_data"}`} onClick={() => open(asset)}
+    aria-label={`Saúde do ativo ${names[asset]}${healthy ? ": SAUDÁVEL." : "."} Ver análise.`}
     aria-haspopup="dialog" title="Abrir análise estrutural do ativo">
-    <span><i aria-hidden="true" /><span><span className="ah-badge-label-full">Saúde do ativo · </span><strong>{snapshot ? statusLabels[status] : loading ? "CARREGANDO" : "DADOS INSUFICIENTES"}</strong></span><span className="ah-badge-chevron" aria-hidden="true">›</span></span>
+    <span><i aria-hidden="true" /><span><span className="ah-badge-label-full">Saúde do ativo · </span><strong>{healthy ? "SAUDÁVEL" : "VER ANÁLISE"}</strong></span><span className="ah-badge-chevron" aria-hidden="true">›</span></span>
     <small>{assetHealthAge(snapshot?.evaluatedAt, now)}</small>
   </button>;
 }

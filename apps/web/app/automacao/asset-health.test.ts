@@ -55,6 +55,22 @@ test("each existing quote card has one accessible health trigger without another
   assert.match(source, /onClose=\{\(\) => setSelected\(null\)\}/);
 });
 
+test("market diagnostics keep a neutral home link while the drawer keeps the true assessment", () => {
+  const attention = { ...snapshot, status: "ATTENTION" as const };
+  const { AssetHealthBadge, BinanceHealthCard, AssetHealthDetails } = load({
+    dashboard: { assets: { BTC: attention }, binance: attention }, now, loading: false, open: () => undefined,
+  });
+  for (const card of [AssetHealthBadge({ asset: "BTC" }), BinanceHealthCard()]) {
+    const html = renderToStaticMarkup(card);
+    assert.match(html, /VER ANÁLISE/);
+    assert.doesNotMatch(html, /ah-tone-attention|SAUDÁVEL|ATENÇÃO/);
+  }
+  const details = renderToStaticMarkup(React.createElement(AssetHealthDetails, {
+    asset: "BTC", snapshot: attention, now, loading: false, readError: false, days: 30, setDays: () => undefined,
+  }));
+  assert.match(details, /ATENÇÃO/);
+});
+
 test("details keep source failure distinct from structural risk and avoid stale history under a new period", () => {
   const { AssetHealthDetails } = load();
   const html = renderToStaticMarkup(React.createElement(AssetHealthDetails, {

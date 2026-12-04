@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { aggregateWatchdogStatus, type WatchdogCheck } from './watchdog-status.ts';
+import { aggregateWatchdogStatus, confirmedDashboardBlocks, type WatchdogCheck } from './watchdog-status.ts';
 const now = Date.parse('2026-09-27T00:01:00Z');
 const check: WatchdogCheck = { shard_id: 'executor-01', checked_at: new Date(now - 10_000).toISOString(),
   shard_state: 'HEALTHY', healthy_engines: 7, recovering_engines: 0, blocked_engines: 0, stale_engines: 0 };
@@ -48,4 +48,38 @@ test('protected deliberate pauses are counted separately and do not create fleet
   assert.equal(result.engines.blocked, 0);
   assert.equal(aggregateWatchdogStatus(['executor-01'], [check], 0, now).engines.paused, 0);
   assert.equal(aggregateWatchdogStatus(['executor-01'], [{ ...check, paused_engines: 1 }], 1, now).status, 'ATTENTION');
+});
+
+const blocked = { ...check, shard_state: 'BLOCKED', blocked_engines: 1 };
+const incident = { incident_id: 'incident-1', shard_id: check.shard_id, engine_id: 'motor-1', account_id: 'account-1',
+  market: 'SOLBRL', severity: 'CRITICAL', detected_condition: 'WATCHDOG_ORDER_OUTCOME_UNKNOWN', state_after: 'BLOCKED',
+  result: 'OPEN', opened_at: new Date(now - 180_000).toISOString(), last_seen_at: check.checked_at,
+  resolved_at: null as string | null, engine: { operator_id: 'operator-1', exchange_account_id: 'account-1',
+    executor_shard_id: check.shard_id, status: 'ACTIVE', environment: 'REAL', symbol: 'SOLBRL' } };
+
+test('Home escalates a fresh confirmed block and an unresolved TP protection failure', () => {
+  assert.equal(confirmedDashboardBlocks([incident], [blocked], 'operator-1', now)[0]?.validUntil, now + 140_000);
+  assert.equal(confirmedDashboardBlocks([{ ...incident, opened_at: new Date(now - 25_000).toISOString(),
+    result: 'BLOCKED_SAFE' }], [blocked], 'operator-1', now).length, 1);
+  assert.equal(confirmedDashboardBlocks([{ ...incident, state_after: 'DEGRADED',
+    detected_condition: 'WATCHDOG_TP_MISSING' }], [blocked], 'operator-1', now).length, 1);
+  assert.equal(confirmedDashboardBlocks([{ ...incident, engine_id: null, account_id: null, engine: null,
+    state_after: 'OFFLINE', detected_condition: 'EXECUTOR_OFFLINE' }], [{ ...check, shard_state: 'OFFLINE' }], 'operator-1', now).length, 1);
+});
+
+test('Recovery, stale or mismatched evidence, other operators and diagnostics stay out of the home alerts', () => {
+  const hidden = [
+    { ...incident, result: 'RECOVERING' },
+    { ...incident, resolved_at: check.checked_at },
+    { ...incident, opened_at: check.checked_at },
+    { ...incident, last_seen_at: new Date(now - 20_000).toISOString() },
+    { ...incident, severity: 'WARNING' },
+    { ...incident, state_after: 'DEGRADED' },
+    { ...incident, market: 'BTCBRL' },
+    { ...incident, engine: { ...incident.engine, status: 'DISABLED' } },
+  ];
+  assert.deepEqual(confirmedDashboardBlocks(hidden, [blocked], 'operator-1', now), []);
+  assert.deepEqual(confirmedDashboardBlocks([incident], [blocked], 'operator-2', now), []);
+  assert.deepEqual(confirmedDashboardBlocks([incident], [check], 'operator-1', now), []);
+  assert.deepEqual(confirmedDashboardBlocks([incident], [blocked], 'operator-1', now + 140_000), []);
 });

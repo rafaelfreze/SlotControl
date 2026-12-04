@@ -57,19 +57,22 @@ export function CapacityCard({ onExecutorObservation, overview = false, attentio
       })
       .catch(() => { if (!abort.signal.aborted) { setObservedNow(Date.now()); setShards([]); } });
     void refresh();
-    const timer = setInterval(() => { if (document.visibilityState === "visible") void refresh(); }, 30_000);
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") { setObservedNow(Date.now()); void refresh(); }
+    }, 30_000);
     return () => { abort.abort(); clearInterval(timer); };
   }, []);
   const visibleShards = overview && shards ? selectOverviewExecutors(shards, observedNow)
     : attentionOnly ? shards?.filter((shard) => executorNeedsAttention(shard, observedNow)) : shards;
-  // The full observation still feeds sync, even when the home shows only five.
+  // Keep reporting every shard to sync even when there are no slots to show.
+  if (overview && !visibleShards?.length) return null;
   if (attentionOnly && (shards === null || shards.length > 0 && !visibleShards?.length)) return null;
   return <section className={`px-capacity${overview ? " px-panel px-capacity--overview" : ""}`} id="coinops-infrastructure" aria-label="Infraestrutura CoinOps">
-    {overview ? <header className="px-capacity-title"><h2>Executores</h2><small>Falhas primeiro</small></header> : null}
+    {overview ? <header className="px-capacity-title"><h2>Executores</h2><small>Vagas disponíveis</small></header> : null}
     {shards === null ? <p className="px-panel px-capacity-notice" role="status">Consultando executores…</p> : shards.length === 0
       ? <p className="px-panel px-capacity-notice" role="status">Telemetria indisponível. Novas ativações ficam bloqueadas; motores existentes continuam operando.</p>
       : visibleShards?.map((shard) => <div key={shard.id} className="px-panel px-capacity-shard" id={`infra-${shard.id}`}
-        data-attention={executorNeedsAttention(shard, observedNow)}>
+        data-attention={!overview && executorNeedsAttention(shard, observedNow)}>
         <button type="button" className="px-capacity-summary px-capacity-expand" aria-expanded={expandedShard === shard.id}
           aria-haspopup="dialog"
           aria-controls={`infra-details-${shard.id}`}
@@ -79,9 +82,8 @@ export function CapacityCard({ onExecutorObservation, overview = false, attentio
             <span>{shard.accountCount} contas · {shard.engineCount} motores</span>
             {!overview && executorNeedsAttention(shard, observedNow) && ["HEALTHY", "OBSERVE"].includes(shard.state) && !shard.alerts.length
               ? <small role="status">Telemetria sem confirmação recente.</small> : null}</span>
-          {overview ? <span className="px-capacity-availability" data-available={!executorNeedsAttention(shard, observedNow) && shard.canAddEngine}
-            title={executorNeedsAttention(shard, observedNow) ? "Verificar saúde e telemetria do executor" : explainAdmission(shard.admission)}>
-            {executorNeedsAttention(shard, observedNow) ? "Verificar" : shard.canAddEngine ? "+1 SIM" : "+1 NÃO"}</span> : null}
+          {overview ? <span className="px-capacity-availability" data-available="true"
+            title={explainAdmission(shard.admission)}>+1 SIM</span> : null}
           <span className="px-capacity-toggle-label" aria-hidden="true">
             {overview ? expandedShard === shard.id ? "−" : "›" : expandedShard === shard.id ? "Ocultar detalhes" : "Ver detalhes"}</span>
         </button>
@@ -133,8 +135,6 @@ export function CapacityCard({ onExecutorObservation, overview = false, attentio
         </div>
         </PremiumDrawer>
       </div>)}
-    {overview && shards && shards.length > (visibleShards?.length ?? 0)
-      ? <small className="px-capacity-remainder">{visibleShards?.length} de {shards.length} executores neste resumo</small> : null}
     {muteError ? <p role="alert">{muteError}</p> : null}
   </section>;
 }

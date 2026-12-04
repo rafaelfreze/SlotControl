@@ -21,7 +21,7 @@ import { AccountFundingCard } from "./account-funding-card";
 import type { FundingSummary } from "@/lib/execution/account-funding";
 import { clearAutomationReadRecovery } from "./automation-read-recovery";
 import { mergeDisplaySymbolRules, type DisplaySymbolRule } from "./display-symbol-rules";
-import { FUNDING_WARNING_AWARENESS_KEY, fundingOnlyBannerAcknowledged, fundingWarningFingerprint,
+import { FUNDING_WARNING_AWARENESS_KEY, fundingWarningFingerprint,
   readFundingWarningAwareness, updateFundingWarningAwareness } from "./funding-warning-awareness";
 import "./funding-warning-awareness.css";
 import { safeHiddenAccountIds, homeVisibleEngines } from "./account-home-visibility";
@@ -376,6 +376,8 @@ export function PremiumAutomation({ view, data: initialData, userLabel, strategy
   const symbols = [...new Set(engines.filter((engine) => (view === "overview" || engine.environment === environment)
     && (selection.accountId === "ALL" || engine.accountId === selection.accountId)).map((engine) => engine.symbol))];
   const allAccounts = selection.accountId === "ALL";
+  const liveHome = allAccounts && environment === "REAL";
+  const engineNames = useMemo(() => new Map(engines.map((engine) => [engine.engineId, engine.accountDisplayName])), [engines]);
   const usdtMarketOrder = ["BTCUSDT", "SOLUSDT"];
   const usdtMarketCharts = [...new Map(assets
     .filter((item) => usdtMarketOrder.includes(item.symbol))
@@ -383,16 +385,15 @@ export function PremiumAutomation({ view, data: initialData, userLabel, strategy
     .sort((left, right) => usdtMarketOrder.indexOf(left.symbol) - usdtMarketOrder.indexOf(right.symbol));
   const healthChartItems = [...usdtMarketCharts.filter((item) => item.asset === "BTC"), "BINANCE" as const,
     ...usdtMarketCharts.filter((item) => item.asset !== "BTC")];
-  const liveStatusAssets = allAccounts && environment === "REAL" && assets.length === 0 && hiddenHomeAccounts.size > 0
-    ? selectPremiumEngines(engines, "REAL", selection) : assets;
+  const liveStatusAssets = (liveHome && assets.length === 0 && hiddenHomeAccounts.size > 0
+    ? selectPremiumEngines(engines, "REAL", selection) : assets).filter((engine) => engine.engineStatus !== "DISABLED");
   const liveStatus = selectedLiveExecutorStatus(liveStatusAssets, data.operator?.engineData
     ?? Object.fromEntries(liveStatusAssets.map((item) => [item.engineId, data])));
-  const liveAssets = useMemo(() => selectPremiumEngines(renderedEngines, "REAL", selection), [renderedEngines, selection]);
+  const liveAssets = useMemo(() => selectPremiumEngines(renderedEngines, "REAL", selection)
+    .filter((engine) => engine.engineStatus !== "DISABLED"), [renderedEngines, selection]);
   const liveConfigured = liveAssets.some((entry) => ["ACTIVE", "PAUSED", "PREPARING"].includes(entry.status));
   const acknowledgedFunding = new Set(fundingAwareness);
-  const hidesKnownFunding = (item: PremiumEngine) => allAccounts && item.environment === "REAL"
-    && fundingOnlyBannerAcknowledged(item, acknowledgedFunding);
-  const displayHealthy = (item: PremiumEngine) => item.health.healthy || hidesKnownFunding(item);
+  const displayHealthy = (item: PremiumEngine) => item.health.healthy;
   // The server intentionally streams the ledger before the executor observations.
   // That short, initial gap is unknown/loading, not an operational incident.
   const initialHealthLoading = Boolean(initialData.deferredHealth && healthPending && healthClock === 0);
@@ -401,12 +402,12 @@ export function PremiumAutomation({ view, data: initialData, userLabel, strategy
   const selectedProtectedPause = environment === "REAL" && !allAccounts && assets.length > 0
     && assets.every((item) => item.entryPauseProtected === true);
   const liveBadgeLabel = view === "live" || view === "overview"
-    ? initialHealthLoading ? "LIVE · ATUALIZANDO" : homePausedOnly || selectedProtectedPause ? "COMPRAS PAUSADAS" : liveActive ? "LIVE" : liveConfigured ? "LIVE · ATENÇÃO" : "EM PREPARAÇÃO"
+    ? initialHealthLoading ? "LIVE · ATUALIZANDO" : homePausedOnly || selectedProtectedPause ? "COMPRAS PAUSADAS" : liveActive || liveHome && liveConfigured ? "LIVE" : liveConfigured ? "LIVE · ATENÇÃO" : "EM PREPARAÇÃO"
     : "REAL · VER NO PAINEL";
   const globalOverCap = environment === "REAL" && groups.some((group) => { const exposure = premiumNativeTotal(group.engines, "exposure"), cap = groupAmount(group, "cap"); return exposure !== null && cap !== null && exposure > cap; });
-  const healthy = homePausedOnly || assets.length > 0 && assets.every(displayHealthy) && !globalOverCap;
-  const showOperationalSummary = allAccounts || !initialHealthLoading && (!healthy
-    || environment === "REAL" && (!liveStatus.online || !liveStatus.binanceConnected));
+  const healthy = homePausedOnly || liveStatusAssets.length > 0 && liveStatusAssets.every(displayHealthy) && !globalOverCap;
+  const showOperationalSummary = !liveHome && (allAccounts || !initialHealthLoading && (!healthy
+    || environment === "REAL" && (!liveStatus.online || !liveStatus.binanceConnected)));
   const paused = homePausedOnly || assets.length > 0 && (environment !== "REAL"
     ? assets.every((item) => item.engineStatus === "PAUSED") : assets.every((item) => item.entryPauseProtected === true));
   const checked = assets.map((item) => item.lastCheck).filter((value): value is string => !!value).sort()[0];
@@ -418,7 +419,7 @@ export function PremiumAutomation({ view, data: initialData, userLabel, strategy
     (slot) => ({ physicalSlotNumber: slot.number, entryState: slot.state })).map((slot) => ({ model: item, slot })));
   const orders = assets.flatMap((item) => item.orders.map((order) => ({ ...order, asset: item.asset, engineId: item.engineId, account: item.accountDisplayName, symbol: item.symbol, currency: item.currency })));
   const alerts = assets.flatMap((item) => item.alerts.map((alert) => ({ asset: item.asset, engineId: item.engineId, account: item.accountDisplayName, symbol: item.symbol, alert })));
-  const visibleAttentionAssets = assets.filter((item) => !displayHealthy(item));
+  const visibleAttentionAssets = assets.filter((item) => item.engineStatus !== "DISABLED" && !displayHealthy(item));
   const changeFundingAwareness = (fingerprints: string[], acknowledge: boolean) => {
     try {
       setFundingAwareness(updateFundingWarningAwareness(window.localStorage, fingerprints, acknowledge));
@@ -456,14 +457,14 @@ const overviewEvents = overview.flatMap(({ env, assets: group }) => group.flatMa
       </section> : null}
       <aside className="px-overview-status" aria-label="Monitoramento operacional">
       {showOperationalSummary ? <section className="px-hero px-panel" aria-label="Sistema operacional"><div className={`px-health ${initialHealthLoading ? "px-health--loading" : healthy && (environment !== "REAL" || liveStatus.online && liveStatus.binanceConnected) || paused ? "" : "px-health--attention"}`}><div><h2>Sistema Operacional</h2><p><i>{initialHealthLoading ? "·" : environment === "REAL" ? liveStatus.online ? "✓" : "!" : paused ? "·" : healthy ? "✓" : "!"}</i>{environment === "REAL" ? "Executor" : "Motor"} <strong>{initialHealthLoading ? "ATUALIZANDO" : environment === "REAL" ? liveStatus.online ? "ONLINE" : "VERIFICAR" : paused ? "PAUSADO" : healthy ? "ATIVO" : "ATENÇÃO"}</strong></p><p><i>{initialHealthLoading ? "·" : environment === "REAL" ? liveStatus.binanceConnected ? "✓" : "!" : "·"}</i>{environment === "REAL" ? "Binance" : environment} <strong>{initialHealthLoading ? "ATUALIZANDO" : environment === "REAL" ? liveStatus.binanceConnected ? "CONNECTED" : "VERIFICAR" : "ISOLADO"}</strong></p><p><i>{initialHealthLoading ? "·" : paused ? "·" : healthy ? "✓" : "!"}</i>Estratégia <strong>{initialHealthLoading ? "ATUALIZANDO" : paused ? "PAUSADA" : healthy ? "ATIVA" : "VERIFICAR"}</strong></p></div><div className="px-health-check"><small>Última verificação<br /><time>{time(checked)}</time></small><button type="button" className="px-button" onClick={() => { setOperationTab("alerts"); goOperations(); }}>Ver logs <PremiumIcon name="arrow" /></button></div></div></section> : null}
-      {data.operator && (view === "live" || view === "overview") ? <WatchdogCard attentionOnly={!allAccounts} /> : null}
+      {data.operator && (view === "live" || view === "overview") ? <WatchdogCard attentionOnly={!allAccounts} engineNames={engineNames} /> : null}
       </aside>
       </div>
       {data.operator && !allAccounts && view === "live" ? <AccountPauseHomePanel key={`pause:${selection.accountId}`}
         selectedAccountId={selection.accountId} accountName={accounts.find((account) => account.id === selection.accountId)?.displayName ?? "Conta"}
         engines={engines.filter((engine) => engine.environment === "REAL" && engine.accountId === selection.accountId)}
         preference={data.operator.accountHomePreferences?.find((preference) => preference.accountId === selection.accountId)} /> : null}
-      {!initialHealthLoading && !healthy && !paused && (globalOverCap || visibleAttentionAssets.length > 0) ? <div className="px-alert-banner" role="status">{globalOverCap ? <p><strong>LIMITE GLOBAL EXCEDIDO</strong>Verifique a reconciliação e os limites autorizados.</p> : null}{visibleAttentionAssets.map((item) => {
+      {!liveHome && !initialHealthLoading && !healthy && !paused && (globalOverCap || visibleAttentionAssets.length > 0) ? <div className="px-alert-banner" role="status">{globalOverCap ? <p><strong>LIMITE GLOBAL EXCEDIDO</strong>Verifique a reconciliação e os limites autorizados.</p> : null}{visibleAttentionAssets.map((item) => {
         const fingerprints = item.alerts.map((alert) => fundingWarningFingerprint(item.engineId, alert))
           .filter((value): value is string => value !== null);
         const known = fingerprints.filter((fingerprint) => acknowledgedFunding.has(fingerprint));
@@ -474,19 +475,21 @@ const overviewEvents = overview.flatMap(({ env, assets: group }) => group.flatMa
         requestAnimationFrame(() => document.querySelector('[data-testid="account-funding-card"]')?.scrollIntoView({ block: "center" }));
       }}>Verificar saldo completo · {item.accountDisplayName}</button> : null}{unseen.length > 0
         ? <span className="px-funding-warning-actions"><button type="button" className="px-button"
-          aria-label={`Já avisei a pessoa · ocultar aviso · ${item.accountDisplayName} · ${item.symbol}`}
-          onClick={() => changeFundingAwareness(unseen, true)}>Já avisei a pessoa · ocultar no início</button>
+          aria-label={`Já avisei a pessoa · ${item.accountDisplayName} · ${item.symbol}`}
+          onClick={() => changeFundingAwareness(unseen, true)}>Já avisei a pessoa</button>
           <small>Preferência deste navegador.</small></span> : null}{!allAccounts && known.length > 0
           ? <span className="px-funding-warning-actions"><small>Aviso reconhecido neste navegador.</small><button type="button"
-            className="px-button" onClick={() => changeFundingAwareness(known, false)}>Reexibir aviso no início</button></span> : null}</p>;
+            className="px-button" onClick={() => changeFundingAwareness(known, false)}>Desfazer confirmação</button></span> : null}</p>;
       })}</div> : null}
       {fundingAwarenessError ? <p className="px-funding-awareness-error" role="alert">Não foi possível alterar a preferência. A exibição anterior foi preservada.</p> : null}
       {data.operator && allAccounts ? <section className="px-account-list-section" aria-label="Contas do operador"><div className="px-section-heading"><h2>Contas</h2><small>{rankedAccounts.length} cadastradas · maiores exposições primeiro</small></div><div className="px-account-grid px-account-grid--list">{rankedAccounts.slice(0, accountLimit).map(({ account, accountEngines }) => {
         const native = premiumNativeGroups(accountEngines);
         const operational = accountEngines.length > 0 && !account.killSwitch && accountEngines.every((item) => displayHealthy(item) && !item.killSwitch);
         return <button type="button" className="px-panel px-account-card" key={account.id} onClick={() => changeSelection({ accountId: account.id, symbol: "ALL" })}>
-          <header><strong>{account.displayName}</strong><span className={`px-badge ${!initialHealthLoading && !operational ? "px-badge--warning" : ""}`}>{initialHealthLoading ? "ATUALIZANDO" : operational ? "OPERACIONAL" : "ACOMPANHAR"}</span></header>
-          <span className="px-account-counts"><span>Motor{accountEngines.filter((item) => item.engineStatus === "ACTIVE").length === 1 ? "" : "es"} <b>{accountEngines.filter((item) => item.engineStatus === "ACTIVE").length}</b></span><span>Ganhos <b>{accountEngines.reduce((sum, item) => sum + (item.gains ?? 0), 0)}</b></span><span>Alertas <b>{accountEngines.reduce((sum, item) => sum + (hidesKnownFunding(item) ? 0 : item.activeIssueCount), 0)}</b></span></span>
+          <header><strong>{account.displayName}</strong>{initialHealthLoading || operational || !liveHome
+            ? <span className={`px-badge ${!initialHealthLoading && !operational ? "px-badge--warning" : ""}`}>{initialHealthLoading ? "ATUALIZANDO" : operational ? "OPERACIONAL" : "ACOMPANHAR"}</span>
+            : null}</header>
+          <span className="px-account-counts"><span>Motor{accountEngines.filter((item) => item.engineStatus === "ACTIVE").length === 1 ? "" : "es"} <b>{accountEngines.filter((item) => item.engineStatus === "ACTIVE").length}</b></span><span>Ganhos <b>{accountEngines.reduce((sum, item) => sum + (item.gains ?? 0), 0)}</b></span>{!liveHome ? <span>Alertas <b>{accountEngines.reduce((sum, item) => sum + item.activeIssueCount, 0)}</b></span> : null}</span>
           {native.map((group) => <span className="px-account-currency" key={group.currency}><b>{group.currency}</b><span>Exposição <strong>{money(premiumNativeTotal(group.engines, "exposure"), group.currency)}</strong></span><span>P&L <strong>{money(premiumNativeTotal(group.engines, "realizedPnl"), group.currency)}</strong></span></span>)}
           <span className="px-caption">Abrir conta →</span>
         </button>;
@@ -521,16 +524,16 @@ const overviewEvents = overview.flatMap(({ env, assets: group }) => group.flatMa
         <section className="px-panel px-limits"><h2>Limites e segurança</h2>{assets.map((item) => <div className={`px-limit px-${item.asset.toLowerCase()}`} key={item.engineId}><span>{item.accountDisplayName} · {item.symbol} <small>({money(item.cap ?? item.capital, item.currency)})</small><strong>{item.exposure !== null && (item.cap ?? item.capital) ? number(item.exposure / (item.cap ?? item.capital)! * 100, 1) + "%" : "—"}</strong></span><div className="px-meter"><i style={{ width: `${Math.min(100, item.exposure !== null && (item.cap ?? item.capital) ? item.exposure / (item.cap ?? item.capital)! * 100 : 0)}%` }} /></div></div>)}<div className="px-limit"><span>Global<strong>{number(percent, 1)}%</strong></span><div className="px-meter"><i style={{ width: `${Math.min(100, percent ?? 0)}%` }} /></div></div><ul><li>✓ {environment === "REAL" ? `Kill switch: ${liveStatus.killSwitch === null ? "não verificado" : liveStatus.killSwitch || assets.some((item) => item.killSwitch) ? "ON · protegido" : "OFF · operação autorizada"}` : "Ambiente sem dinheiro real"}</li><li>✓ {assets.map((item) => item.symbol).join(" · ") || "Nenhum motor neste filtro"}</li><li>✓ Saques, transferências, margem e Futures bloqueados no CoinOps</li></ul></section>
 <section className="px-panel px-activity"><div className="px-section-heading"><h2>Últimas atividades</h2><button type="button" className="px-button" onClick={() => setPanel("audit")}>Ver todas ›</button></div>{assets.some((engine) => data.unavailableModules?.includes(`live-history:${engine.engineId}`)) ? <p className="px-warning" role="status">Histórico de atividades temporariamente indisponível nesta leitura. Posições e ordens são consultadas separadamente; nenhum evento ausente foi tratado como inexistente.</p> : null}{events.slice(0, 5).map((event, index) => <div className="px-event" key={`${event.id}-${index}`}><time>{time(event.at).split(", ")[1] ?? time(event.at)}</time><span>{event.type.replaceAll("_", " ")}<small>{event.account} · {event.symbol}{event.slotNumber ? ` · Slot #${event.slotNumber}` : ""}</small></span><b>Ledger</b></div>)}{!events.length && !assets.some((engine) => data.unavailableModules?.includes(`live-history:${engine.engineId}`)) ? <p className="px-empty">Sem eventos recentes disponíveis.</p> : null}</section></div> : null}
       </> : <div className="px-overview-bottom"><section className="px-panel px-activity"><div className="px-section-heading"><h2>Atividade dos ambientes</h2><a className="px-button" href={reportHref}>Relatórios ›</a></div>{overviewEvents.slice(0, 5).map((event, index) => <div className="px-event" key={`${event.environment}-${event.id}-${index}`}><time>{time(event.at).split(", ")[1] ?? time(event.at)}</time><span>{event.type.replaceAll("_", " ")}<small>{event.account} · {event.symbol}{event.slotNumber ? ` · Slot #${event.slotNumber}` : ""}</small></span><b>{event.environment === "REAL" ? "Real" : event.environment === "SHADOW" ? "Shadow" : "Testnet"}</b></div>)}{!overviewEvents.length ? <p className="px-empty">Sem eventos recentes disponíveis.</p> : null}</section><section className="px-panel px-overview-health"><h2>Acompanhamento por ambiente</h2>{overview.map(({ env, assets: group }) => <a key={env} href={viewHref(env === "REAL" ? "live" : env === "SHADOW" ? "shadow" : "testnet")}><strong>{env === "REAL" ? "Real" : env === "SHADOW" ? "Shadow" : "Testnet"}<PremiumIcon name="arrow" /></strong><span>{group.filter((item) => !item.health.healthy).map((item) => `${item.accountDisplayName} · ${item.symbol}: ${item.health.reason}`).join(" · ") || (group.length ? "Motores selecionados sem alerta operacional ativo." : "Nenhum motor neste filtro.")}</span><small>{group.reduce((sum, item) => sum + item.historicalCount, 0)} ocorrências históricas preservadas</small></a>)}</section></div>}
-      <section className="px-panel px-system"><h2>Status do sistema</h2><div>{[
+      {!liveHome ? <section className="px-panel px-system"><h2>Status do sistema</h2><div>{[
         ["server", "Executor", liveStatus.online ? "ONLINE" : "VERIFICAR", liveStatus.ip ?? "Não consultado"],
         ["shield", "Binance API", liveStatus.binanceConnected ? "CONECTADA" : "VERIFICAR", liveStatus.latencyMs !== null ? `${liveStatus.latencyMs} ms · GET` : liveStatus.binanceConnected ? "GET validado pelo executor" : "Sem evidência"],
         ["server", "Banco de dados", "LEDGER LIDO", "Supabase · coinops"],
         ["chart", "Strategy Engine", healthy ? "ATIVA" : "VERIFICAR", `${assets.map((item) => item.slots.length).join(" / ")} slots físicos`],
         ["shield", "Reconciliação", healthy ? "SEM ERRO ATIVO" : "ATENÇÃO", time(checked)],
         ["reports", "Versão publicada", data.deploymentSha?.slice(0, 7) ?? "LOCAL", "Interface 5.5 · monitor server-side 6h"],
-      ].map(([icon, label, value, detail]) => <div key={label}><PremiumIcon name={icon as IconName} /><span><small>{label}</small><strong>{value}</strong><small>{detail}</small></span></div>)}</div></section>
+      ].map(([icon, label, value, detail]) => <div key={label}><PremiumIcon name={icon as IconName} /><span><small>{label}</small><strong>{value}</strong><small>{detail}</small></span></div>)}</div></section> : null}
       <PremiumReferenceTicker market={market} />
-      <footer className="px-footer"><span><strong>CoinOps</strong> · Operando com disciplina. Sempre.</span><span><i />{environment === "REAL" ? initialHealthLoading ? "LIVE · ATUALIZANDO" : liveActive ? "LIVE PRODUCTION" : liveConfigured ? "LIVE · ACOMPANHAR" : "PRODUCTION · PREPARAÇÃO" : environment === "SHADOW" ? "SHADOW VIRTUAL" : "BINANCE TESTNET"}</span><span>Dados consultados · {time(checked)}</span></footer>
+      <footer className="px-footer"><span><strong>CoinOps</strong> · Operando com disciplina. Sempre.</span><span><i />{environment === "REAL" ? initialHealthLoading ? "LIVE · ATUALIZANDO" : liveActive || liveHome && liveConfigured ? "LIVE PRODUCTION" : liveConfigured ? "LIVE · ACOMPANHAR" : "PRODUCTION · PREPARAÇÃO" : environment === "SHADOW" ? "SHADOW VIRTUAL" : "BINANCE TESTNET"}</span><span>Dados consultados · {time(checked)}</span></footer>
     </main>
     <PremiumDrawer open={panel !== null} title={title} onClose={() => setPanel(null)}>
       {visited.strategy || panel === "strategy" ? <div hidden={panel !== "strategy"}>{(view === "live" || view === "testnet") && data.operator ? <>

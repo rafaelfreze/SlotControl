@@ -157,7 +157,7 @@ test("existing capacity poll publishes hints and premium selection scopes the au
   const capacity = readFileSync(new URL("./capacity-card.tsx", import.meta.url), "utf8");
   const premium = readFileSync(new URL("./premium-automation.tsx", import.meta.url), "utf8");
   assert.match(capacity, /observationCallback\.current\?\.\(observed\)/);
-  assert.match(capacity, /document\.visibilityState === "visible"\) void refresh\(\); \}, 30_000/);
+  assert.match(capacity, /document\.visibilityState === "visible"\) \{ setObservedNow\(Date\.now\(\)\); void refresh\(\); \}/);
   assert.match(premium, /selectPremiumEngines\(engines, "REAL", selection\)\.map/);
   assert.match(premium, /<CapacityCard onExecutorObservation=\{sync\.observeExecutors\}/);
 });

@@ -22,21 +22,21 @@ test("healthy and transient OBSERVE do not imply a fault", () => {
 });
 
 const shard = (id: string, canAddEngine = true, state = "HEALTHY") => ({ ...healthy, id, canAddEngine, state });
-test("home keeps faults first, then only executors with persisted space", () => {
+test("home shows only fresh executors with persisted space", () => {
   const input = [shard("executor-01", false), shard("executor-02"), shard("executor-03", false, "OFFLINE"), shard("executor-04", true, "OBSERVE")];
-  assert.deepEqual(selectOverviewExecutors(input, now).map((item) => item.id), ["executor-03", "executor-02", "executor-04"]);
+  assert.deepEqual(selectOverviewExecutors(input, now).map((item) => item.id), ["executor-02", "executor-04"]);
   assert.equal(input[0].id, "executor-01");
   assert.equal(input[0].canAddEngine, false);
 });
-test("without usable capacity all executors remain eligible; stale evidence comes first", () => {
+test("home hides the capacity card when no executor can admit a motor", () => {
   const stale = { ...shard("executor-03"), heartbeatAt: null };
   assert.deepEqual(selectOverviewExecutors([shard("executor-01", false), shard("executor-02", false), stale], now)
-    .map((item) => item.id), ["executor-03", "executor-01", "executor-02"]);
+    .map((item) => item.id), []);
 });
-test("home caps five, faults precede available shards including future executors", () => {
+test("home caps five and does not turn an advisory into an admission denial", () => {
   const input = Array.from({ length: 8 }, (_, index) => shard(`executor-0${index + 1}`));
-  input[7].state = "WARNING";
-  assert.deepEqual(selectOverviewExecutors(input, now).map((item) => item.id), ["executor-08", "executor-01", "executor-02", "executor-03", "executor-04"]);
+  input[0].state = "WARNING";
+  assert.deepEqual(selectOverviewExecutors(input, now).map((item) => item.id), ["executor-01", "executor-02", "executor-03", "executor-04", "executor-05"]);
   assert.deepEqual(selectOverviewExecutors([], now), []);
 });
 test("faults and alerts remain visible, including muted capacity limit", () => {
@@ -45,7 +45,7 @@ test("faults and alerts remain visible, including muted capacity limit", () => {
   assert.equal(executorNeedsAttention({ ...healthy, alerts: [{ code: "FAULT" }] }, now), true);
 });
 test("missing, expired, invalid and future observations cannot hide an executor", () => {
-  for (const value of [null, "invalid", new Date(now - 120_001).toISOString(), new Date(now + 1).toISOString()]) {
+  for (const value of [null, "invalid", new Date(now - 120_001).toISOString(), new Date(now + 5_001).toISOString()]) {
     assert.equal(executorNeedsAttention({ ...healthy, observedAt: value }, now), true);
     assert.equal(executorNeedsAttention({ ...healthy, heartbeatAt: value }, now), true);
   }

@@ -2,7 +2,8 @@ import { NextResponse } from "next/server";
 import { getCoinOpsServiceTenantId, getSupabaseDataSchema } from "@/lib/supabase/env";
 import { createClient } from "@/lib/supabase/server";
 import { createServiceRoleClient } from "@/lib/supabase/service-role";
-import { aggregateWatchdogStatus } from "@/lib/coinops-watchdog/watchdog-status";
+import { aggregateWatchdogStatus, confirmedDashboardBlocks, type WatchdogDashboardBlock } from "@/lib/coinops-watchdog/watchdog-status";
+import { OPERATIONAL_PUSH_FRESH_MS } from "@/lib/coinops-notifications/operational-push-policy";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -32,7 +33,22 @@ export async function GET() {
   ]);
   if (shards.error || checks.error || incidents.error || reliability.error || criticalAlerts.error)
     return NextResponse.json({ error: "COINOPS_WATCHDOG_READ_FAILED" }, { status: 503, headers });
-  return NextResponse.json({ ...aggregateWatchdogStatus((shards.data ?? []).map((item) => item.id),
-    checks.data ?? [], criticalAlerts.count ?? 0), lastIncident: incidents.data?.[0] ?? null,
+  const enabledIds = (shards.data ?? []).map((item) => item.id);
+  const readings = (checks.data ?? []).filter((check) => enabledIds.includes(check.shard_id));
+  const needsInvestigation = readings.filter((check) => ["BLOCKED", "OFFLINE"].includes(check.shard_state));
+  let blockingIncidents: WatchdogDashboardBlock[] = [];
+  if (needsInvestigation.length > 0) {
+    const evidence = await service.from("watchdog_incidents")
+      .select("incident_id,shard_id,engine_id,account_id,market,detected_condition,severity,state_after,result,opened_at,last_seen_at,resolved_at,engine:trading_engines!watchdog_incidents_engine_id_fkey(operator_id,exchange_account_id,executor_shard_id,symbol,environment,status)")
+      .in("shard_id", needsInvestigation.map((check) => check.shard_id))
+      .eq("severity", "CRITICAL").in("state_after", ["BLOCKED", "DEGRADED", "OFFLINE"]).in("result", ["OPEN", "BLOCKED_SAFE"])
+      .is("resolved_at", null).gte("last_seen_at", new Date(Date.now() - OPERATIONAL_PUSH_FRESH_MS).toISOString())
+      .order("last_seen_at", { ascending: false });
+    if (evidence.error) return NextResponse.json({ error: "COINOPS_WATCHDOG_READ_FAILED" }, { status: 503, headers });
+    blockingIncidents = confirmedDashboardBlocks((evidence.data ?? []) as unknown as Parameters<typeof confirmedDashboardBlocks>[0],
+      needsInvestigation, operator.data.id, Date.now());
+  }
+  return NextResponse.json({ ...aggregateWatchdogStatus(enabledIds, readings, criticalAlerts.count ?? 0),
+  blockingIncidents, lastIncident: incidents.data?.[0] ?? null,
   autoRecoveries24h: reliability.data?.watchdogRecoveries ?? 0, reliability: reliability.data }, { headers });
 }

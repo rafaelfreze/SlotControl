@@ -55,3 +55,10 @@ test("presentation hiding preserves full synchronization and selector inventorie
   assert.match(panel, /expectedEngineIds: current\.map/);
   assert.match(panel, /AbortSignal\.timeout\(60_000\)/);
 });
+
+test("archived motors do not enter the live home but remain accessible in the account", () => {
+  const motors = [paused(), paused("retired", { engineStatus: "DISABLED", cycleId: null, status: "NOT_STARTED" })];
+  assert.deepEqual(homeVisibleEngines(motors, { accountId: "ALL", symbol: "ALL" }, new Set()).map((motor) => motor.engineId),
+    ["A-SOL"]);
+  assert.equal(homeVisibleEngines(motors, { accountId: "A", symbol: "ALL" }, new Set()), motors);
+});

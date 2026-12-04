@@ -57,7 +57,7 @@ test("local preference stores no amount or payload and failed storage cannot sil
   const source = readFileSync(new URL("./funding-warning-awareness.ts", import.meta.url), "utf8");
   assert.doesNotMatch(source, /fetch\(|resolved_at|createServiceRoleClient|kill_switch|sendPush/);
   const premium = readFileSync(new URL("./premium-automation.tsx", import.meta.url), "utf8");
-  assert.match(premium, /fundingOnlyBannerAcknowledged\(item, acknowledgedFunding\)/);
+  assert.match(premium, /!liveHome && !initialHealthLoading && !healthy/);
   assert.match(premium, /Aviso reconhecido neste navegador/);
-  assert.match(premium, /Reexibir aviso no início/);
+  assert.match(premium, /Desfazer confirmação/);
 });

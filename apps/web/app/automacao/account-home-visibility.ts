@@ -25,5 +25,5 @@ export function safeHiddenAccountIds(engines: PremiumEngine[], preferences: Acco
 export function homeVisibleEngines(engines: PremiumEngine[], selection: PremiumSelection,
   hiddenAccounts: ReadonlySet<string>): PremiumEngine[] {
   return selection.accountId === "ALL" ? engines.filter((engine) => engine.environment !== "REAL"
-    || !hiddenAccounts.has(engine.accountId)) : engines;
+    || engine.engineStatus !== "DISABLED" && !hiddenAccounts.has(engine.accountId)) : engines;
 }
