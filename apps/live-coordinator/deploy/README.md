@@ -1,7 +1,10 @@
 # Deployment público do coordenador restrito
 
 Preparação de código; estes arquivos não foram executados em Production.
-Node `v24.21.0`, o mesmo alvo público certificado da frota. Não há servidor
+Node `v24.21.0`, o mesmo alvo público certificado da frota, com SHA-256 do
+binário Linux x64 fixado no installer. Um arquivo upstream de dono numérico é
+copiado para inode próprio root-owned; nunca se altera o inode do executor.
+Hardlink é permitido somente para origem já pertencente a root. Não há servidor
 Next, porta HTTP, nova plataforma, chave Platform ou credencial Binance aqui.
 
 O bundle vem do builder existente, de revisão **COMMITTED** do GitHub/main:

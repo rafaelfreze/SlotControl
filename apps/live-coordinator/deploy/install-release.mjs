@@ -10,6 +10,7 @@ export const DEPLOYMENT = Object.freeze({ user: "coinops-coordinator", group: "c
   base: "/opt/coinops-coordinator", state: "/var/lib/coinops-live-coordinator",
   env: "/etc/coinops/live-coordinator.env", unit: "coinops-live-coordinator.service",
   support: "/usr/local/lib/coinops-coordinator", nodeVersion: "v24.21.0",
+  nodeSha256: "7fde7b8afa198da66257f42ee2001d874c7355631e6d1579a5fb5ef1f246df4c",
   node: "/usr/local/lib/coinops-coordinator/node-v24.21.0/bin/node",
   session: "/var/lib/coinops-live-coordinator/auth/session.json" });
 const source = dirname(fileURLToPath(import.meta.url));
@@ -130,14 +131,22 @@ async function publicFile(path, bytes, mode = 0o644) {
 }
 async function provisionPublicNode() {
   const original = await realpath(process.execPath), info = await lstat(original);
-  if (process.version !== DEPLOYMENT.nodeVersion || !info.isFile() || info.uid !== 0 || fileMode(info) & 0o022
+  if (process.version !== DEPLOYMENT.nodeVersion || process.arch !== "x64" || !info.isFile() || fileMode(info) & 0o022
     || (fileMode(info)&0o555)!==0o555)
     fail("COORDINATOR_DEPLOY_NODE_INVALID");
+  const bytes = await readFile(original);
+  if (digest(bytes) !== DEPLOYMENT.nodeSha256) fail("COORDINATOR_DEPLOY_NODE_INVALID");
   for (const path of [DEPLOYMENT.support, join(DEPLOYMENT.support, "node-v24.21.0"), dirname(DEPLOYMENT.node)]) await safeDirectory(path);
-  if (!await exists(DEPLOYMENT.node)) await link(original, DEPLOYMENT.node);
+  if (!await exists(DEPLOYMENT.node)) {
+    // Archive owners may be numeric upstream UIDs. Never chown/chmod the
+    // executor's shared inode. Only root-owned code may be hardlinked; all
+    // other sources are copied from these exact pinned, already-read bytes.
+    if (info.uid === 0) { await link(original, DEPLOYMENT.node); await syncDirectory(dirname(DEPLOYMENT.node)); }
+    else await publicFile(DEPLOYMENT.node, bytes, 0o755);
+  }
   const target = await lstat(DEPLOYMENT.node);
   if (!target.isFile() || target.isSymbolicLink() || target.uid !== 0 || target.mode & 0o022
-    || digest(await readFile(DEPLOYMENT.node)) !== digest(await readFile(original))
+    || digest(await readFile(DEPLOYMENT.node)) !== DEPLOYMENT.nodeSha256
     || run(DEPLOYMENT.node, ["--version"]).trim() !== DEPLOYMENT.nodeVersion) fail("COORDINATOR_DEPLOY_NODE_INVALID");
 }
 async function preflight(release, revision, hash) {

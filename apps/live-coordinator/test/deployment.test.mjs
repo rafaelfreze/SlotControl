@@ -85,4 +85,5 @@ test("systemd service preserves fencing drain, owns one flock, denies native pri
   assert.match(service,/ExecStartPre=\/usr\/bin\/env -i PATH=\/usr\/bin:\/bin/);
   assert.doesNotMatch(service,/MemoryMax=|MemoryHigh=|CPUQuota=|SUPABASE_SERVICE_ROLE_KEY|\/usr\/local\/bin\/node|KillSignal=SIGKILL/);
   assert.equal(DEPLOYMENT.node,"/usr/local/lib/coinops-coordinator/node-v24.21.0/bin/node");
+  assert.equal(DEPLOYMENT.nodeSha256,"7fde7b8afa198da66257f42ee2001d874c7355631e6d1579a5fb5ef1f246df4c");
 });
