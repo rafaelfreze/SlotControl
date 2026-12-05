@@ -271,7 +271,18 @@ function fixture(engine: string, failures: Record<string, { code: string; status
     robot_v1_live_slot_accounts: physical().map(row => ({ ...scope, ...row })),
     robot_v1_live_orders: Array.from({ length: manyOrders ? 1201 : 1 }, (_, i) => ({ ...scope, id: `${engine}:order:${i}` })),
   };
-  const service = { from(table: string) {
+  const service = { rpc(name: string, args: Record<string, string>, options: { get: boolean }) {
+    assert.equal(name, "read_live_ledger_snapshot"); assert.deepEqual(options, { get: true });
+    assert.deepEqual(args, { p_run_id: run.id, p_tenant_id: scope.tenant_id, p_engine_id: engine });
+    reads.push(name); const attempt = attempts[name] = (attempts[name] ?? 0) + 1;
+    const failure = failures[name];
+    return { abortSignal: async (signal: AbortSignal) => {
+      assert.ok(signal instanceof AbortSignal);
+      return failure && attempt === 1 ? { data: null, error: { code: failure.code }, status: failure.status }
+        : { data: { slots: rows.robot_v1_live_slots, accounts: rows.robot_v1_live_slot_accounts,
+          orders: rows.robot_v1_live_orders.slice(0, 500) }, error: null, status: 200 };
+    } };
+  }, from(table: string) {
     const filters: Record<string, unknown> = {}; let range: [number, number] | null = null;
     const chain = { select: () => chain, order: () => chain, abortSignal: () => chain,
       eq: (key: string, value: unknown) => { filters[key] = value; return chain; },
@@ -290,7 +301,7 @@ function fixture(engine: string, failures: Record<string, { code: string; status
     "./engine-slot-topology": slotTopology,
     "./live-account-budget-alert": { resolveAccountBudgetAlert, AccountBudgetAlertResolutionError },
     "./live-exposure-read": { readLiveExposure },
-    "./live-ledger-read": { boundedLedgerRead, observeLedgerRows, assertPhysicalLedger },
+    "./live-ledger-read": { boundedLedgerRead, observeLedgerRecord, observeLedgerRows, assertPhysicalLedger },
     "./complete-ledger-read": { completeLedgerRead }, "./operator-context": { assertRowEngine: (row: Record<string, unknown>) => {
       assert.equal(row.trading_engine_id, engine); assert.equal(row.exchange_account_id, "same-account");
     } } };
@@ -301,21 +312,29 @@ function fixture(engine: string, failures: Record<string, { code: string; status
   return { reads, rows, read: () => (exports.readLedger as (s: unknown, r: unknown) => Promise<{ orders: { id: string }[] }>)(service, run) };
 }
 
-test("real runRows discards partial results, pages all orders and isolates same account cross-shard", async () => {
+test("real runRows pages full history, retries a complete read and isolates the same account cross-shard", async () => {
   for (const engine of ["a", "b"]) {
-    const f = fixture(engine, { robot_v1_live_slots: { code: "PGRST003", status: 504 } }, true);
+    const f = fixture(engine, { robot_v1_live_orders: { code: "PGRST003", status: 504 } }, true);
     const ledger = await f.read();
     assert.equal(ledger.orders.length, 1201);
     assert.ok(ledger.orders.every(row => row.id.startsWith(`${engine}:`)));
-    assert.equal(f.reads.filter(table => table === "robot_v1_live_slot_accounts").length, 2);
+    assert.deepEqual(f.reads, ["read_live_ledger_snapshot", "robot_v1_live_orders", "read_live_ledger_snapshot",
+      "robot_v1_live_orders", "robot_v1_live_orders"]);
   }
 });
 
-test("parallel transient read cannot mask a permission failure; incomplete physical data cannot pass", async () => {
-  const f = fixture("a", { robot_v1_live_slots: { code: "PGRST003", status: 504 },
-    robot_v1_live_orders: { code: "42501", status: 403 } });
+test("each stage reads new ledger data in one GET for the first page", async () => {
+  const f = fixture("a");
+  assert.equal((await f.read()).orders.length, 1);
+  f.rows.robot_v1_live_orders.push({ ...f.rows.robot_v1_live_orders[0], id: "a:new" });
+  assert.equal((await f.read()).orders.length, 2);
+  assert.deepEqual(f.reads, ["read_live_ledger_snapshot", "read_live_ledger_snapshot"]);
+});
+
+test("a snapshot permission error or incomplete physical data cannot pass", async () => {
+  const f = fixture("a", { read_live_ledger_snapshot: { code: "42501", status: 403 } });
   await assert.rejects(f.read(), readErrors.LiveLedgerReadFailed);
-  assert.equal(f.reads.length, 3);
+  assert.equal(f.reads.length, 1);
   const missing = fixture("b"); missing.rows.robot_v1_live_slots.pop();
   await assert.rejects(missing.read(), /LEDGER_INCOMPLETE/);
 });

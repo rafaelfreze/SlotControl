@@ -288,7 +288,13 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
     || options.auditEventRecovery || options.alerts?.some(group => group.some(alert =>
       isLedgerTlsReadRecovery(alert.code, alert.details) || isLedgerOrderJsonReadRecovery(alert.code, alert.details)
         || isTradeSnapshotRecovery(alert.code, alert.details)));
-  const service = { from(table: string) {
+  const service = { rpc(name: string, input: Record<string, string>, flags: { get: boolean }) {
+    assert.equal(name, "read_live_ledger_snapshot"); assert.equal(flags.get, true);
+    assert.deepEqual(input, { p_run_id: run.id, p_tenant_id: scope.tenant_id, p_engine_id: scope.trading_engine_id });
+    return { abortSignal: async () => options.ledgerDenied
+      ? { data: null, error: { code: "42501" }, status: 403 }
+      : { data: { slots, orders, accounts }, error: null, status: 200 } };
+  }, from(table: string) {
     const filters: Record<string, unknown> = {};
     let mutation: Record<string, unknown> | null = null;
     let page: [number, number] | null = null;

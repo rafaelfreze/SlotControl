@@ -1,7 +1,7 @@
 import { LiveLedgerReadFailed, LiveReadUnavailable } from "./live-read-error.ts";
 import { DEFAULT_ENGINE_SLOT_COUNT, hasCompletePhysicalSlotSet } from "./engine-slot-topology.ts";
 
-type Resource = "slots" | "orders" | "slot_accounts" | "monthly_target" | "monthly_gains"
+type Resource = "slots" | "orders" | "slot_accounts" | "run_snapshot" | "monthly_target" | "monthly_gains"
   | "bulk_checkpoint" | "config_gate" | "quote_cap" | "preparation" | "operator" | "ath_profile"
   | "exposure_runs" | "exposure_engines" | "exposure_slots" | "exposure_orders"
   | "capital_refresh_events" | "entry_priority_watchdog_alert"
@@ -38,7 +38,7 @@ export async function observeLedgerRows<T>(resource: Resource, query: PromiseLik
       && /^TypeError:\s*fetch failed(?:\s|$)/.test(provider.message));
     // PostgREST JS returns this envelope when JSON.parse fails on a successful
     // response. A malformed order page must be discarded and read again.
-    const invalidOrderJson = resource === "orders" && status === 200
+    const invalidOrderJson = (resource === "orders" || resource === "run_snapshot") && status === 200
       && result.success === false && result.data === null && result.count === null
       && Object.keys(provider).length === 1 && Object.hasOwn(provider, "message")
       && typeof provider.message === "string" && provider.message.length > 0;

@@ -88,6 +88,7 @@ async function fixture({ slotCount = 100, slotCapital = 11, normalSpacingRate = 
   };
   await db.exec(read("supabase/tests/configurable_engine_slots_fixture.sql"));
   await db.exec(read("supabase/migrations/20261016161550_configurable_live_engine_slots.sql"));
+  await db.exec(read("supabase/migrations/20261205141500_coinops_live_ledger_snapshot.sql"));
   await db.exec(`create unique index test_events_natural on coinops.robot_v1_live_events(run_id,event_key);
     create table coinops.robot_v1_live_fills(id uuid default gen_random_uuid(),order_id uuid,product_id uuid,tenant_id uuid,user_id uuid,
       operator_id uuid,exchange_account_id uuid,trading_engine_id uuid,symbol text,exchange_trade_id text,
@@ -255,7 +256,15 @@ async function fixture({ slotCount = 100, slotCapital = 11, normalSpacingRate = 
       update:data=>{if(recording&&table==="robot_v1_live_runs"&&data.lease_until)metrics.renew++;values=data;return chain;},upsert:data=>{values=data;upsert=true;return chain;},
       maybeSingle:()=>execute(true),single:()=>execute(true),then:done=>execute(false).then(done)};
     return chain;
-  }, async rpc(name,input) {
+  }, rpc(name,input,options) {
+    if(name==="read_live_ledger_snapshot") {
+      assert.deepEqual(options,{get:true});
+      return {abortSignal:async()=>({data:(await query("select coinops.read_live_ledger_snapshot($1,$2,$3) as ledger",
+        [input.p_run_id,input.p_tenant_id,input.p_engine_id]))[0].ledger,error:null})};
+    }
+    return writeFixtureRpc(name,input);
+  } };
+  async function writeFixtureRpc(name,input) {
     assert.ok(["sync_robot_v1_live_order","credit_robot_v1_live_closed_slot","acknowledge_account_order_budget","record_live_reconciliation_checkpoint"].includes(name),`Unexpected financial RPC ${name}`);
     if(recording&&["sync_robot_v1_live_order","credit_robot_v1_live_closed_slot"].includes(name)) name === "sync_robot_v1_live_order" ? metrics.sync++ : metrics.credit++;
     const entries=Object.entries(input),params=entries.map(([,value])=>Array.isArray(value)||value&&typeof value === "object" ? JSON.stringify(value) : value);
@@ -265,7 +274,7 @@ async function fixture({ slotCount = 100, slotCapital = 11, normalSpacingRate = 
     if (name === "sync_robot_v1_live_order" && ++synced === shouldCrash) { shouldCrash=null; throw new Error("SIMULATED_PROCESS_EXIT_AFTER_DURABLE_SYNC"); }
     if (name === "credit_robot_v1_live_closed_slot" && ++credited === shouldCrashCredit) { shouldCrashCredit=null; throw new Error("SIMULATED_PROCESS_EXIT_AFTER_DURABLE_CREDIT"); }
     return {data:rows,error:null};
-  } };
+  }
   const compile = (path, dependencies) => {
     const exported={};const compiled=ts.transpileModule(read(path),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
     new Function("require","exports",compiled)(name=>dependencies[name]??{},exported);return exported;
@@ -337,8 +346,8 @@ test("100 simultaneous TP fills: actual transport + canonical SQL settle exactly
   assert.ok(phaseMetrics.peakObservationsInFlight>1&&phaseMetrics.peakObservationsInFlight<=4,"canonical acknowledged-SELL worker pool is bounded at4");
   assert.equal(rows.orders.filter(row=>row.side==="SELL"&&row.status==="FILLED"&&row.trades_reconciled).length,100);
   assert.equal(rows.slots.filter(row=>Number(row.position_quantity)===0).length,100);
-  await f.api.creditClosedSlots(f.service,f.run,rows,await f.state());
-  await f.api.creditClosedSlots(f.service,f.run,await f.api.runRows(f.service,f.run),await f.state());
+  await f.api.creditClosedSlots(f.service,f.run,rows,async () => (await f.state()).filters.quantityStep);
+  await f.api.creditClosedSlots(f.service,f.run,await f.api.runRows(f.service,f.run),async () => (await f.state()).filters.quantityStep);
   const gains=await f.query(`select count(*)::int n from coinops.robot_v1_monthly_slot_gains`);
   assert.equal(gains[0].n,100);
   assert.deepEqual((await f.query(`select sum(gain_count)::int gains,sum(balance_brl)::numeric balance from coinops.robot_v1_live_slot_accounts where trading_engine_id='${id(4)}'`))[0],{gains:100,balance:"1132.99950000"});
@@ -357,8 +366,8 @@ test("crash after fill37 durable sync resumes idempotently; confirmed fills/gain
   const f=await fixture({crashAfterSync:37}); t.after(()=>f.db.close());
   await assert.rejects(reconcilePhase(f),/SIMULATED_PROCESS_EXIT_AFTER_DURABLE_SYNC/);
   const rows=await reconcilePhase(f);
-  await f.api.creditClosedSlots(f.service,f.run,rows,await f.state());
-  await f.api.creditClosedSlots(f.service,f.run,await f.api.runRows(f.service,f.run),await f.state());
+  await f.api.creditClosedSlots(f.service,f.run,rows,async () => (await f.state()).filters.quantityStep);
+  await f.api.creditClosedSlots(f.service,f.run,await f.api.runRows(f.service,f.run),async () => (await f.state()).filters.quantityStep);
   assert.equal((await f.query(`select count(*)::int n from coinops.robot_v1_live_fills`))[0].n,200);
   assert.equal((await f.query(`select count(*)::int n from coinops.robot_v1_monthly_slot_gains`))[0].n,100);
   assert.equal((await f.query(`select sum(gain_count)::int n from coinops.robot_v1_live_slot_accounts where trading_engine_id='${id(4)}'`))[0].n,100);
@@ -366,7 +375,7 @@ test("crash after fill37 durable sync resumes idempotently; confirmed fills/gain
 
 test("503 before exchange query retries through actual web transport; same100 fills with no Binance write",async t=>{
   const f=await fixture(); t.after(()=>f.db.close()); f.fail();
-  const rows=await reconcilePhase(f);await f.api.creditClosedSlots(f.service,f.run,rows,await f.state());
+  const rows=await reconcilePhase(f);await f.api.creditClosedSlots(f.service,f.run,rows,async () => (await f.state()).filters.quantityStep);
   assert.equal((await f.query(`select count(*)::int n from coinops.robot_v1_live_fills`))[0].n,200);
   assert.equal((await f.query(`select count(*)::int n from coinops.robot_v1_monthly_slot_gains`))[0].n,100);
 });
@@ -374,7 +383,7 @@ test("503 before exchange query retries through actual web transport; same100 fi
 test("three intermittent503s share invocation retry pool and100fills converge without duplicates",async t=>{
   const f=await fixture({transientQuerySlots:[1,50,100]});t.after(()=>f.db.close());
   const rows=await reconcilePhase(f);
-  await f.api.creditClosedSlots(f.service,f.run,rows,await f.state());
+  await f.api.creditClosedSlots(f.service,f.run,rows,async () => (await f.state()).filters.quantityStep);
   assert.equal((await f.query(`select count(*)::int n from coinops.robot_v1_live_fills`))[0].n,200);
   assert.equal((await f.query(`select count(*)::int n from coinops.robot_v1_monthly_slot_gains`))[0].n,100);
   console.log(JSON.stringify({scenario:"THREE_INTERMITTENT_503S",weights:f.totals(),metrics:f.metrics}));
@@ -391,7 +400,7 @@ test("fourth distinct503 drains inflight workers; next invocation resumes remain
   const durable=(await f.query(`select count(*)::int n from coinops.robot_v1_live_fills`))[0].n;
   assert.ok(durable>100&&durable<200,"partial already settled fills survive the failed observation");
   assert.equal((await f.query(`select count(*)::int n from coinops.robot_v1_monthly_slot_gains`))[0].n,0);
-  const rows=await reconcilePhase(f);await f.api.creditClosedSlots(f.service,f.run,rows,await f.state());
+  const rows=await reconcilePhase(f);await f.api.creditClosedSlots(f.service,f.run,rows,async () => (await f.state()).filters.quantityStep);
   assert.equal((await f.query(`select count(*)::int n from coinops.robot_v1_live_fills`))[0].n,200);
   assert.equal((await f.query(`select count(*)::int n from coinops.robot_v1_monthly_slot_gains`))[0].n,100);
   assert.equal(JSON.stringify(await f.query(`select * from coinops.robot_v1_live_slot_accounts where trading_engine_id='${id(5)}' order by slot_number`)),f.beforeSibling);
@@ -400,9 +409,9 @@ test("fourth distinct503 drains inflight workers; next invocation resumes remain
 test("crash after gain37 durable credit resumes remaining63; reinvestment/gain-count/monthly rows exactly once",async t=>{
   const f=await fixture({crashAfterCredit:37});t.after(()=>f.db.close());
   const rows=await reconcilePhase(f);
-  await assert.rejects(f.api.creditClosedSlots(f.service,f.run,rows,await f.state()),/SIMULATED_PROCESS_EXIT_AFTER_DURABLE_CREDIT/);
+  await assert.rejects(f.api.creditClosedSlots(f.service,f.run,rows,async () => (await f.state()).filters.quantityStep),/SIMULATED_PROCESS_EXIT_AFTER_DURABLE_CREDIT/);
   assert.equal((await f.query(`select count(*)::int n from coinops.robot_v1_monthly_slot_gains`))[0].n,37);
-  await f.api.creditClosedSlots(f.service,f.run,await f.api.runRows(f.service,f.run),await f.state());
+  await f.api.creditClosedSlots(f.service,f.run,await f.api.runRows(f.service,f.run),async () => (await f.state()).filters.quantityStep);
   assert.equal((await f.query(`select count(*)::int n from coinops.robot_v1_monthly_slot_gains`))[0].n,100);
   assert.equal((await f.query(`select sum(gain_count)::int n from coinops.robot_v1_live_slot_accounts where trading_engine_id='${id(4)}'`))[0].n,100);
 });
@@ -412,7 +421,7 @@ test("75 simultaneous fills preserve25 resident TPs and sibling25 without recrea
   const old=await f.query(`select * from coinops.robot_v1_live_orders where side='SELL' and slot_number>75 order by slot_number`);
   const rows=await reconcilePhase(f),state=await f.state();
   await f.api.ensureTakeProfits(f.service,f.run,rows,state);
-  await f.api.creditClosedSlots(f.service,f.run,rows,state);
+  await f.api.creditClosedSlots(f.service,f.run,rows,async () => state.filters.quantityStep);
   assert.equal((await f.query(`select count(*)::int n from coinops.robot_v1_monthly_slot_gains`))[0].n,75);
   assert.deepEqual(await f.query(`select * from coinops.robot_v1_live_orders where side='SELL' and slot_number>75 order by slot_number`),old);
   assert.equal((await f.query(`select count(*)::int n from coinops.robot_v1_live_slots where position_quantity>0`))[0].n,25);
@@ -453,7 +462,7 @@ test("120s bounded progress uses actual SQL checkpoint;37 credits yield, next in
   assert.deepEqual((await f.query(`select reconciliation_checkpoint from coinops.robot_v1_live_runs where id='${id(6)}'`))[0].reconciliation_checkpoint,
     first.reconciliation_checkpoint,"unchanged work must not manufacture new observed_at");
   let completed=0;
-  const yielded=await f.api.creditClosedSlots(f.service,f.run,rows,await f.state(),async()=>{
+  const yielded=await f.api.creditClosedSlots(f.service,f.run,rows,async () => (await f.state()).filters.quantityStep,async()=>{
     completed++;
     return completed===37 ? f.api.checkpointLargeEngineProgress(f.service,f.run,f.clockNow()-120001,"CREDIT_SLOTS") : false;
   });
@@ -462,7 +471,7 @@ test("120s bounded progress uses actual SQL checkpoint;37 credits yield, next in
   assert.equal(second.last_reconciled_at,null);assert.equal(second.reconciliation_checkpoint.credited_gains,37);
   assert.equal(second.reconciliation_checkpoint.started_at,first.reconciliation_checkpoint.started_at);
   const nextInvocationStarted=f.clockNow();
-  const finished=await f.api.creditClosedSlots(f.service,f.run,await f.api.runRows(f.service,f.run),await f.state(),
+  const finished=await f.api.creditClosedSlots(f.service,f.run,await f.api.runRows(f.service,f.run),async () => (await f.state()).filters.quantityStep,
     ()=>f.api.checkpointLargeEngineProgress(f.service,f.run,nextInvocationStarted,"CREDIT_SLOTS"));
   assert.equal(finished,false);
   assert.equal((await f.query(`select count(*)::int n from coinops.robot_v1_monthly_slot_gains`))[0].n,100);

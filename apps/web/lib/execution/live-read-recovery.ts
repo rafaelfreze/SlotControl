@@ -415,7 +415,7 @@ export function verifiedReadRecoveryAlert(status: string, runId: string,
         || alert.details?.root_code !== alert.code)
     || alert.code === "COINOPS_LIVE_LEDGER_READ_STALE"
       && (alert.details?.root_code !== "COINOPS_LIVE_LEDGER_READ_UNAVAILABLE"
-        || !["ledger/slots", "ledger/orders", "ledger/slot_accounts", "ledger/monthly_target",
+        || !["ledger/slots", "ledger/orders", "ledger/slot_accounts", "ledger/run_snapshot", "ledger/monthly_target",
           "ledger/monthly_gains", "ledger/bulk_checkpoint", "ledger/config_gate", "ledger/quote_cap",
           "ledger/preparation", "ledger/operator", ...EXPOSURE_READ_PATHS,
           ...BUDGET_ALERT_READ_PATHS, CAPITAL_AUDIT_READ_PATH,

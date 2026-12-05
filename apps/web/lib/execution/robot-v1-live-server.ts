@@ -201,32 +201,27 @@ async function scopedPreparation(service: Service, userId: string, asset: V1Asse
 }
 
 async function runRows(service: Service, run: Run) {
+  const engine = run.engine;
+  if (!engine) throw new Error("COINOPS_LIVE_ENGINE_UNRESOLVED");
   return boundedLedgerRead(async (deadline, attempt) => {
-    const [s, o, a] = await Promise.allSettled([
-      observeLedgerRows<Slot>("slots", service.from("robot_v1_live_slots").select("*")
-        .eq("run_id", run.id).eq("tenant_id", run.tenant_id).eq("trading_engine_id", run.trading_engine_id)
-        .order("slot_number").abortSignal(deadline), deadline, attempt),
-      completeLedgerRead<Order>(async (start, end) => ({ error: null,
-        data: await observeLedgerRows<Order>("orders", service.from("robot_v1_live_orders").select("*")
+    const snapshot = await observeLedgerRecord<{ slots: Slot[]; accounts: Account[]; orders: Order[] }>("run_snapshot",
+      service.rpc("read_live_ledger_snapshot", { p_run_id: run.id, p_tenant_id: run.tenant_id,
+        p_engine_id: run.trading_engine_id }, { get: true }).abortSignal(deadline),
+      deadline, attempt, "COINOPS_LIVE_LEDGER_INCOMPLETE");
+    const { slots, accounts } = snapshot;
+    if (!Array.isArray(slots) || !Array.isArray(accounts) || !Array.isArray(snapshot.orders))
+      throw new Error("COINOPS_LIVE_LEDGER_INCOMPLETE");
+    const slotCount = configuredEngineSlotCount(engine);
+    assertPhysicalLedger(slots, slotCount); assertPhysicalLedger(accounts, slotCount);
+    // A full first page still requires an authoritative continuation. No
+    // snapshot is reused at a later trading stage or after a transient error.
+    const orders = await completeLedgerRead<Order>(async (start, end) => ({ error: null,
+      data: start === 0 ? snapshot.orders : await observeLedgerRows<Order>("orders",
+        service.from("robot_v1_live_orders").select("*")
           .eq("run_id", run.id).eq("tenant_id", run.tenant_id).eq("trading_engine_id", run.trading_engine_id)
           .order("created_at").order("id").range(start, end).abortSignal(deadline), deadline, attempt) }),
-      "COINOPS_LIVE_LEDGER_INCOMPLETE"),
-      observeLedgerRows<Account>("slot_accounts", service.from("robot_v1_live_slot_accounts").select("*")
-        .eq("product_id", run.product_id).eq("tenant_id", run.tenant_id).eq("user_id", run.user_id)
-        .eq("trading_engine_id", run.trading_engine_id).order("slot_number").abortSignal(deadline), deadline, attempt),
-    ]);
-    // Wait for every bounded observation: a transient response must not hide
-    // a simultaneous permission/schema failure from another ledger table.
-    for (const result of [s, o, a]) if (result.status === "rejected"
-      && !(result.reason instanceof LiveReadUnavailable)) throw result.reason;
-    if (s.status === "rejected") throw s.reason;
-    if (o.status === "rejected") throw o.reason;
-    if (a.status === "rejected") throw a.reason;
-    const slots = s.value, orders = o.value, accounts = a.value;
-    if (!run.engine) throw new Error("COINOPS_LIVE_ENGINE_UNRESOLVED");
-    const slotCount = configuredEngineSlotCount(run.engine);
-    assertPhysicalLedger(slots, slotCount); assertPhysicalLedger(accounts, slotCount);
-    for (const row of [...slots, ...orders, ...accounts]) assertRowEngine(row, run.engine);
+    "COINOPS_LIVE_LEDGER_INCOMPLETE");
+    for (const row of [...slots, ...orders, ...accounts]) assertRowEngine(row, engine);
     return { slots, orders, accounts };
   });
 }
