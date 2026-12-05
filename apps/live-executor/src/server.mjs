@@ -110,6 +110,7 @@ export function createExecutorHandler({ secret, stateDirectory, expectedEgressIp
     value.isolation_contract = ACCOUNT_ORDER_POLICY;
     value.account_order_budget_protocol = 1;
     value.order_observation_protocol = 1;
+    value.order_batch_observation_protocol = 1;
     value.entry_market_protocol = 1;
     value.order_cap_alignment_protocol = 1;
     value.partial_entry_recovery_protocol = 1;
@@ -136,6 +137,7 @@ export function createExecutorHandler({ secret, stateDirectory, expectedEgressIp
       : path === "/v1/state" ? "READ_STATE" : path === "/v1/query-order" ? "QUERY_ORDER"
       : path === "/v1/trades" ? "READ_TRADES"
       : path === "/v1/observe-order" ? "OBSERVE_ORDER"
+      : path === "/v1/query-orders" ? "QUERY_ORDERS"
       : path === "/v1/prove-unsent-order" ? "UNSENT_ORDER_ATTESTATION"
       : path === "/v1/reconciliation" ? "READ_RECONCILIATION" : "DENIED";
     let outcome = "DENIED", status = 403, decisionId = null, symbol = null, keyHash = null, scope = null, legacyClient = false;
@@ -153,7 +155,7 @@ export function createExecutorHandler({ secret, stateDirectory, expectedEgressIp
         return;
       }
       if (request.method !== "POST" || !["/v1/health", "/v1/capacity", "/v1/dry-run", "/v1/state", "/v1/query-order",
-        "/v1/trades", "/v1/observe-order", "/v1/prove-unsent-order", "/v1/reconciliation", "/v1/create-order", "/v1/cancel-order",
+        "/v1/trades", "/v1/observe-order", "/v1/query-orders", "/v1/prove-unsent-order", "/v1/reconciliation", "/v1/create-order", "/v1/cancel-order",
         "/v1/admin/credentials", "/v1/admin/registry", "/v1/admin/snapshot", "/v1/admin/order-budget", "/v1/admin/account-policy", "/v1/admin/promote",
         "/v1/admin/capital", "/v1/admin/account-cap", "/v1/admin/registry-append", "/v1/testnet/transport"].includes(path))
         throw new ExecutorRejection("EXECUTOR_ROUTE_DENIED", 404);
@@ -492,6 +494,7 @@ export function createExecutorHandler({ secret, stateDirectory, expectedEgressIp
           egress_ipv4: ip, egress_ipv4_verified: ip === expectedEgressIp,
           isolation_contract: ACCOUNT_ORDER_POLICY, account_order_budget_protocol: 1,
           order_observation_protocol: 1,
+          order_batch_observation_protocol: 1,
           account_order_budget_enforced: accountBudgetEnabled, unsent_recovery_protocol: 1, unsent_tp_recovery_protocol: 1, entry_market_protocol: 1,
           order_cap_alignment_protocol:1,
           partial_entry_recovery_protocol:1,
@@ -518,6 +521,7 @@ export function createExecutorHandler({ secret, stateDirectory, expectedEgressIp
             price: snapshot.price, bnb_brl_price: snapshot.bnbBrlPrice,
             bnb_quote_price: snapshot.bnbBrlPrice,
             supports_unfilled_buy_cancel: true,
+            order_batch_observation_protocol: 1,
             execution_caps: { engine: engine.hard_cap_quote,
               account: engine.account_cap_quote, max_order: engine.max_order_quote },
             open_orders: snapshot.openOrders, observed_at: new Date(now()).toISOString() });
@@ -527,6 +531,12 @@ export function createExecutorHandler({ secret, stateDirectory, expectedEgressIp
           if (!Number.isInteger(engine.slot_count) || engine.slot_count <= 25)
             throw new ExecutorRejection("EXECUTOR_ORDER_OBSERVATION_SCOPE_DENIED", 403);
           const observed = await transport.observeOwnedOrder(symbol, input.clientOrderId, input.orderId ?? null);
+          outcome = "READ_ONLY"; status = 200;
+          writeJson(response, 200, { ...scope, ...observed });
+          return;
+        }
+        if (path === "/v1/query-orders") {
+          const observed = await transport.queryOwnedOrderBatch(symbol, input.orders);
           outcome = "READ_ONLY"; status = 200;
           writeJson(response, 200, { ...scope, ...observed });
           return;

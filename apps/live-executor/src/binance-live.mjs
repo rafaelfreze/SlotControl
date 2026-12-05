@@ -163,6 +163,8 @@ export class BinanceLiveTransport {
       throw new ExecutorRejection("EXECUTOR_ORDER_ID_INVALID", 400);
     const response = await this.signed("GET", "/api/v3/order", params);
     if (response.code === -2013) return null;
+    if (response.status === 429 || response.status === 418 || response.code === -1003)
+      throw new ExecutorRejection("EXECUTOR_BINANCE_RATE_LIMITED", 503);
     if (!response.ok) throw new ExecutorRejection("EXECUTOR_ORDER_QUERY_FAILED", 503);
     const body = response.body;
     if (body.symbol !== symbol || !expectedOrderId && body.clientOrderId !== clientOrderId)
@@ -180,6 +182,32 @@ export class BinanceLiveTransport {
     this.observedOrderIdentities.set(clientOrderId, `${symbol}:${order.orderId}:${order.side}`);
     await this.ownershipEvidence?.record(order);
     return order;
+  }
+
+  /** Bounded GET-only observations, never an atomic exchange snapshot. All
+   * identities are checked before the first read; a partial failure returns
+   * no usable prefix. The clock offset alone is shared within this request. */
+  async queryOwnedOrderBatch(symbol, orders) {
+    if (!Array.isArray(orders) || orders.length < 1 || orders.length > 25)
+      throw new ExecutorRejection("EXECUTOR_ORDER_BATCH_INVALID", 400);
+    const clients = new Set(), ids = new Set();
+    for (const item of orders) {
+      if (!item || typeof item.clientOrderId !== "string" || typeof item.orderId !== "string"
+        || !/^\d+$/.test(item.orderId) || clients.has(item.clientOrderId) || ids.has(item.orderId))
+        throw new ExecutorRejection("EXECUTOR_ORDER_BATCH_INVALID", 400);
+      this.ownership(symbol, item.clientOrderId);
+      clients.add(item.clientOrderId); ids.add(item.orderId);
+    }
+    const started = this.now(), observations = [];
+    for (const item of orders) {
+      // Leave transport time below the 35s authenticated caller deadline.
+      if (this.now() - started >= 20_000)
+        throw new ExecutorRejection("EXECUTOR_ORDER_BATCH_INCOMPLETE", 503);
+      const order = await this.queryOrder(symbol, item.clientOrderId, item.orderId);
+      observations.push({ clientOrderId: item.clientOrderId, orderId: item.orderId,
+        order, observed_at: new Date(this.now()).toISOString() });
+    }
+    return { order_batch_observation_protocol: 1, observations };
   }
 
   async ownedTrades(symbol, clientOrderId, orderId) {
