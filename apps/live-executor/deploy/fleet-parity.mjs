@@ -21,7 +21,8 @@ const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const fail = (code) => { throw new Error(code); };
 const allowedPath = (value) => typeof value === "string" && !value.includes("..")
   && /^[a-zA-Z0-9._/-]+$/.test(value) && (value === PACKAGE
-    || value.startsWith("apps/live-executor/src/") || value.startsWith("apps/web/lib/execution/"));
+    || value.startsWith("apps/live-executor/src/") || value.startsWith("apps/web/lib/execution/")
+    || value === "apps/web/lib/coinops-coordinator/scoped-auth-session.ts");
 
 export function validateManifest(input) {
   if (!input || input.contract_version !== 1 || !SHA.test(input.target_sha ?? "")

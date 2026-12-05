@@ -110,6 +110,32 @@ todos os shards, incidentes/deliveries e os nove engines LIVE sem mudança de
 ordens, kill switches ou estratégia. Para rollback, retornar a Vercel ao SHA
 anterior (removendo o cron); manter as duas tabelas como trilha histórica.
 Nunca fazer DROP de incidente ou reverter ordens por causa do watchdog.
+
+### Retorno de um motor ao coordenador Vercel
+
+Use o fallback da checagem existente apenas após a retirada do cron LIVE e com
+`COINOPS_COORDINATOR_PRIMARY_ENABLED` e `COINOPS_DISTRIBUTED_AUTHORITY_ENABLED`
+ativos. O Watchdog primeiro registra suas verificações e incidentes normais.
+O RPC de leitura `read_live_coordinator_fallback_runs` retorna apenas ciclos
+ativos ou pausados de motores REAL explicitamente atribuídos a `VERCEL`, com
+tenant e shard habilitado confirmados. A frota totalmente atribuída ao Node
+retorna lista vazia.
+
+No rollback, deixe o motor terminar a execução atual no Node e finalize o
+handoff canônico para `VERCEL`. O Watchdog executa `WATCHDOG_COORDINATOR_ROLLBACK`
+no próximo ciclo elegível, sob uma nova lease e barreira nativa. Usa o mesmo
+pool de até quatro workers por shard e substitui a tentativa stale desse motor
+no ciclo. Quando há trabalho Vercel, o Watchdog registra seu resultado real na
+auditoria existente `live-execution`. A falha de discovery aparece como
+`ATTENTION` e preserva a checagem de incidentes. O Watchdog não escolhe um novo
+owner quando um Node falha.
+
+Confirme o owner pelo relatório de autoridade e pelo evento de reconciliação do
+motor. Coordene o cadastro de novos motores com o fluxo de atribuição antes de
+retirar o cron LIVE. O fallback exige atribuição explícita. O teto de duração da
+rota acompanha o cron LIVE anterior durante rollback e a frequência permanece
+uma vez por minuto.
+
 # TP PREPARED após timeout na ativação (COINOPS_LIVE_SUBMISSION_OUTCOME_UNKNOWN)
 
 Se a ativação REAL expirar, o primeiro processamento financeiro ocorre no cron,

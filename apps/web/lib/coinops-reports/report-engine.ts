@@ -16,6 +16,7 @@ import { buildScopedEngineReports } from "./engine-report-scope.ts";
 import { buildLivePerformanceEvidence } from "./live-performance-audit.ts";
 import { buildSlotPresentationAudit } from "./slot-presentation-audit.ts";
 import { buildEngineIsolationAudit } from "./engine-isolation-audit.ts";
+import { buildCoordinatorAuthorityAudit } from "./coordinator-authority-audit.ts";
 import { auditPausedEntryEvidence, pausedProtectionDetails } from "./paused-entry-audit.ts";
 import { DEFAULT_ENGINE_SLOT_COUNT, validateEngineSlotCount } from "../execution/engine-slot-topology.ts";
 import { largeEngineProgressAudit } from "./large-engine-progress-audit.ts";
@@ -475,9 +476,9 @@ export function buildAuditReport(input: AuditInput, filters: AuditFilters, exten
     source: "robot_v1_live_events:TRADING_FLOW_OWNER + robot_v1_live_alerts + incident_knowledge", evidence_scope: "CURRENT_CODE_CONTRACT",
     notes: "Watchdog é fallback, não etapa de gain/fill. GET-equivalente: 4 tentativas; registry: somente timeout comprovado, 2 leituras completas de até 5s com intervalo de 250ms, sem reutilizar autorização parcial. Ledger: 2 leituras completas de até 5s/250ms; ordens paginadas por ID, 25 slots físicos únicos e 25 contas obrigatórios. Status 0 no envelope exato do SDK, sem código do provedor, permite repetir somente o GET. Em ledger/orders, HTTP 200 com o envelope exato de JSON inválido do SDK descarta a página e usa a mesma tentativa limitada. A assinatura legada LOAD_LEDGER/ledger/orders/HTTP 200/tentativa 1 sem código, e o checkpoint específico após exaustão, exigem reconciliação fresca posterior, proteção integral e decisões e despachos assentados duas vezes sob lease/CAS. O relatório conserva a assinatura original sem exportar o corpo da resposta. Timeout/conexão/502/503/504/525 e rejeição sem resposta HTTP usam checkpoint TRANSIENT_LEDGER_READ após exaustão; após 5min, LEDGER_READ_STALE local. Mensal REAL: target e totais de gains usam o mesmo snapshot GET-only limitado; ledger/monthly_target e ledger/monthly_gains compartilham checkpoint e janela, nunca zeram gains por falha de consulta. MONTHLY_GAIN_LEDGER_UNAVAILABLE legado exige origem de leitura mensal e prova atual íntegra sob lease/CAS. Target ausente, ganho divergente ou ambíguo permanece fechado. Provider code, recurso, HTTP e tentativas são preservados sem payloads. Permission/schema e dados realmente incompletos não ganham retry. Falha legada LEDGER_INCOMPLETE em LOAD_LEDGER/RECONCILE_ORDERS só retoma após ledger completo, escopo, reconciliação, TP e caps comprovados sob lease e CAS do mesmo incidente. Identidade/permissão/POST ambíguo não ganha retry. Falha de registry legada em LOAD_LEDGER só retoma após escopo fresco, reconciliação, TP e caps válidos. Ausência transitória: somente ordem já reconhecida por ID exato; nunca autoriza novo POST. Reconciliação incompleta não atualiza freshness. Atribuição ausente = UNKNOWN, não 0%. Assinatura corrigida reincidente = RECURRENCE_REGRESSION." });
   if (filters.environments.includes("REAL")) rules.push({ effective_from: input.generatedAt, environment: "REAL", asset: null,
-    parameter: "unsent_entry_recovery", value: "SIGNED_NO_FETCH_OR_FENCED_DURABLE_ABSENCE_AND_EXACT_GET", unit: "enum", version: 3,
+    parameter: "unsent_entry_recovery", value: "SIGNED_NO_FETCH_OR_FENCED_DURABLE_ABSENCE_AND_EXACT_GET", unit: "enum", version: 4,
     source: "robot_v1_live_events:ACCOUNT_ORDER_NOT_SUBMITTED + robot_v1_strategy_decisions", evidence_scope: "CURRENT_CODE_CONTRACT",
-    notes: "Ausência de ordem/timeout não comprova não envio. Claim pendente/concluído impede recuperação. Exceção histórica: rejeição pré-POST exata no journal do runtime fixado, prova HMAC de escopo/claim, fence e GET exato sem ordem; claim é arquivado, não apagado. Guard e clientOrderId permanecem. Novo despacho exige lease, orçamento fresco, saldo Spot e proteção. Evento persistido comprova a liberação, não fill ou nova ordem." });
+    notes: "Ausência de ordem/timeout não comprova não envio. Claim pendente/concluído impede recuperação. A rejeição de autoridade de geração é persistida antes da resposta, em registro HMAC imutável vinculado ao run, decisão, clientOrderId e hash do corpo original. O protocolo engine_generation_unsent_protocol=1 permite consultar essa prova após resposta perdida/reinício, sob geração atual, journal íntegro e GET próprio; INITIAL também exige essa prova, nunca ausência presumida. A consulta assina nonce/corpo atuais e conserva origin_run_id, origin_decision_id e origin_body_sha256 na auditoria. Exceção histórica: rejeição pré-POST exata no journal do runtime fixado, prova HMAC de escopo/claim, fence e GET exato sem ordem; claim é arquivado, não apagado. Guard e clientOrderId permanecem. Novo despacho exige lease, orçamento fresco, saldo Spot e proteção. Evento persistido comprova a liberação, não fill ou nova ordem." });
   if (filters.environments.includes("REAL")) rules.push({ effective_from: input.generatedAt, environment: "REAL", asset: null,
     parameter: "physical_spot_quote_balance", value: "FRESH_PHYSICAL_SPOT_BEFORE_NEW_BUY", unit: "enum", version: 1,
     source: "robot_v1_live_events:ENTRY_QUOTE_BALANCE_HOLD/ENTRY_QUOTE_BALANCE_AVAILABLE + robot_v1_live_alerts", evidence_scope: "CURRENT_CODE_CONTRACT",
@@ -981,6 +982,13 @@ export function buildAuditReport(input: AuditInput, filters: AuditFilters, exten
   }
   const isolationAudit = buildEngineIsolationAudit(source("engine_isolation"));
   datasets.engine_isolation.push(...isolationAudit.rows);
+  const coordinatorAudit = buildCoordinatorAuthorityAudit(source("coordinator_authority").filter((row) => selected(row, filters)));
+  datasets.engine_isolation.push(...coordinatorAudit.rows);
+  datasets.checks.push(...coordinatorAudit.checks);
+  if (coordinatorAudit.rows.length) datasets.rules.push({ environment: "REAL",
+    parameter: "distributed_coordinator_authority", field: "authority_generation", unit: "generation", version: 34,
+    source: "live_coordinator_authorities + coordinator_partition_checks",
+    notes: "Atribuição por motor, geração monotônica, lease canônica e confirmação nativa. A saúde técnica exige leitura recente da partição esperada. Evidência atual, sem inferência histórica." });
   datasets.checks.push(...isolationAudit.checks);
   datasets.checks.push(buildPreLiveAuditGate(datasets, incompleteSources));
   for (const check of datasets.checks.filter((row) => row.status !== "PASS")) warnings.push(`${check.code}: ${check.explanation}`);

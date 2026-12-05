@@ -1,6 +1,7 @@
 const SHA = /^[a-f0-9]{40}$/;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
-export const COORDINATOR_PROTOCOL = 1;
+export const COORDINATOR_PROTOCOL = 2;
+export const COORDINATOR_FIXTURE_PROTOCOL = 1;
 export const AUTHORITY_SOURCE = "NODE_COORDINATOR";
 
 export function validateScope(scope) {

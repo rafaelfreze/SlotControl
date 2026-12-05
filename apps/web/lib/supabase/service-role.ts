@@ -3,8 +3,13 @@ import { createClient as createSupabaseClient } from "@supabase/supabase-js";
 import { getCoinOpsServiceTenantId, getSupabaseDataSchema } from "./env";
 import { fetchOperationalData } from "./no-store-fetch";
 import { WORKLOAD_CODE_SHA256 } from "./workload-fingerprint.generated";
+import { createScopedCoordinatorClient } from "../coinops-coordinator/scoped-client";
 
 export function createServiceRoleClient(requestTimeoutMs?: number) {
+  if (process.env.COINOPS_COORDINATOR_MODE === "LIVE") {
+    if (process.env.SUPABASE_SERVICE_ROLE_KEY) throw Error("COINOPS_COORDINATOR_PRIVILEGED_KEY_FORBIDDEN");
+    return createScopedCoordinatorClient(requestTimeoutMs);
+  }
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 

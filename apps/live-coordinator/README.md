@@ -1,4 +1,4 @@
-# CoinOps — coordenador Node V6
+# CoinOps — coordenador Node V7
 
 Código preparado para certificação e integração com o control plane canônico.
 **Nenhum serviço LIVE é instalado ou ativado por este diretório.** Não há
@@ -12,9 +12,11 @@ estratégia financeira, ledger, recovery de ordens ou cliente Binance paralelo.
   `assertLiveReadiness`, fencing de geração no transporte nativo e credencial
   de banco restrita ao escopo do coordenador. Marcadores de capability sozinhos
   não certificam esses controles.
-- O runtime nativo atual não possui esse fence e o `service_role` Platform é
-  amplo. **Esses são bloqueios reais à transferência LIVE.** O flag
-  `COINOPS_COORDINATOR_LIVE_ENABLED` não contorna nenhum deles.
+- O protocolo 2 usa autoridade **por engine/run** no código canônico. O
+  agendador não adquire um ticket por shard nem inventa renew/release externos.
+  Implementação de fence/SQL e flags não comprovam provisionamento ou promoção:
+  sessão restrita, barreira nativa, readiness e handoff precisam estar
+  certificados. `COINOPS_COORDINATOR_LIVE_ENABLED` não contorna esses controles.
 - O projeto permitido é `otdfpmsegjxpqrzisfmi`, schema `coinops`, ambiente REAL.
   A partição é um `executorShardId` explícito, sem mudar a exposição/orçamento
   global de contas que possuam motores em mais de um shard.
@@ -47,38 +49,40 @@ dicionário quando seu conteúdo muda. Nenhum desses testes certifica fence nati
 O entrypoint empacotado, pertencente ao código oficial, exporta:
 
 ```javascript
-export const COORDINATOR_ADAPTER_PROTOCOL = 1;
+export const COORDINATOR_ADAPTER_PROTOCOL = 2;
 export async function createCoordinatorAdapter({ scope, release }) {
   return {
-    protocol: 1,
+    protocol: 2,
     capabilities: {
       financialFencing: 1,
+      sharedAuthority: 1,
       nativeGenerationFencing: 1,
       scopedDatabaseCredential: 1,
     },
     observe: async ({ scope, release, signal }) => ({ status: "OBSERVED" }),
     assertLiveReadiness: async ({ scope, release, signal }) => false,
-    execute: async ({ scope, release, authority, source, signal }) => { /* canônico */ },
-    authority: {
-      acquire: async ({ scope, ownerId, source, release, signal }) => null,
-      renew: async ({ scope, authority, signal }) => { /* RPC canônico */ },
-      assert: async ({ scope, authority, signal }) => false,
-      release: async ({ scope, authority, outcome, signal }) => { /* CAS exato */ },
-    },
+    execute: async ({ scope, release, source, signal }) => { /* partição canônica */ },
   };
 }
 ```
 
 O exemplo não é um adaptador LIVE e não é instalado. `scope` contém `product`,
-`projectRef`, `schema`, `environment`, `tenantId` e `shardId`. Um ticket tem
-`tenantId`, `shardId`, `ownerId`, `generation` inteira positiva,
-`source=NODE_COORDINATOR` e `expiresAt` ISO. O handle mantém a identidade imutável
-e expõe a expiração atualizada por renew; não muda de geração durante um ciclo.
-O adaptador deve preservar essa referência em seu contexto ou consultar a
-autoridade atual: um spread antigo não pode alongar a validade de um ticket.
+`projectRef`, `schema`, `environment`, `tenantId` e `shardId`. A origem é
+`NODE_COORDINATOR`. Cada engine reclama sua lease/geração, recebe a barreira
+nativa e renova/libera pelo fluxo canônico; o agendador não recebe nem distribui
+handles financeiros. As quatro capabilities são contratos declarados; a prova
+atual de `assertLiveReadiness` e o enforcement financeiro independente continuam
+obrigatórios, antes de cada ciclo e em cada fronteira canônica.
 
-`execute` delega ao mesmo `handleLiveCron(Request, "EXECUTION",
-{executorShardId})` e aos reconciliadores existentes. A autorização compartilhada
+Protocolo 1 permanece para SHADOW e fixtures legadas identificadas explicitamente
+por `fixtureOnly: true`. O runner LIVE recusa protocolo 1 e qualquer adaptador
+`fixtureOnly`, mesmo com flags/capabilities habilitadas. A compatibilidade de
+fixture não é uma rota alternativa para Production.
+
+`execute` delega a `executeLiveCoordinatorPartition({executorShardId, engineIds},
+signal)` e aos reconciliadores existentes. Esse entrypoint interno valida o
+contexto restrito do coordenador; não cria Request com bearer de operador nem
+simula a autenticação do cron HTTP. A autorização compartilhada
 deve alcançar cada fronteira de dispatch, inclusive Watchdog/retomada e chamadas
 Vercel remanescentes. Uma asserção inicial não cerca um POST que já começou.
 
@@ -90,12 +94,14 @@ Vercel remanescentes. Uma asserção inicial não cerca um POST que já começou
   financeira após timeout, 503, falha de log ou ACK incerto.
 - Deadline solicita abort cooperativo. Não abandona a promise, não libera
   autoridade nem inicia outro ciclo enquanto houver trabalho em voo.
-- Renew é serial e limitado ao ciclo. Falha/geração divergente solicita abort.
-  Um renew concluído durante drain não cria outro timer.
-- SIGTERM/SIGINT param novos ciclos e aguardam execução/renew/release. Não há
+- No protocolo 2, renew/release são por engine dentro do canônico, sem lease
+  externa por shard. O signal de parada chega à partição e sua promise só termina
+  após o cleanup correspondente; o agendador não fabrica conclusão financeira.
+- SIGTERM/SIGINT param novos ciclos e aguardam execução/cleanup. Não há
   kill por nome de processo nem timeout que finja que uma ordem terminou.
-- Falha no release fica visível como `COORDINATOR_RELEASE_FAILED`; não causa
-  retry de trading. Um novo owner depende do CAS/expiração canônicos.
+- Falhas canônicas permanecem visíveis; não causam retry de trading pelo
+  agendador. Um novo owner depende do CAS/expiração/barreira canônicos. Os testes
+  de release/renew do protocolo 1 continuam isolados como fixtures históricas.
 - Eventos contêm somente estado, shard, release e código sanitizado. Não contêm
   tickets, tenant/account IDs, saldos, payloads, credenciais ou mensagens brutas.
 
@@ -115,7 +121,7 @@ Somente nomes; nenhum segredo faz parte do bundle:
 | `NEXT_PUBLIC_SUPABASE_URL` | origem exata do projeto oficial; obrigatório em LIVE |
 | `COINOPS_COORDINATOR_INTERVAL_MS` | 60000 padrão; não alterar para reduzir proteções |
 | `COINOPS_COORDINATOR_CYCLE_TIMEOUT_MS` | 240000 padrão; abort cooperativo |
-| `COINOPS_COORDINATOR_RENEW_MS` | 30000 padrão; RPC próprio também limitado |
+| `COINOPS_COORDINATOR_RENEW_MS` | compatibilidade das fixtures protocolo 1; não agenda renew no protocolo 2 |
 
 Credencial restrita do control plane e transportes são responsabilidade do
 adaptador/provisionamento certificado. Não copiar `service_role` Platform,
@@ -191,10 +197,10 @@ essas provas, coexistência/picos/recovery e procedimento de handoff/rollback.
 
 ## Bloqueios ao handoff LIVE
 
-1. Fence de geração nativo ainda ausente, incluindo cancelar/criar/recuperar.
-2. Credencial de banco restrita e seu provisionamento ainda não certificados.
-3. Adaptador canônico/autoridade compartilhada/atestado completo ainda necessários.
-4. Ainda é necessário validar crash após POST, concorrência distribuída e rollback
+1. Instalação e enforcement certificados do fence nativo, incluindo cancelar/criar/recuperar.
+2. Credencial de banco restrita e seu provisionamento precisam de prova atual.
+3. Adaptador canônico protocolo 2, autoridade compartilhada e readiness atuais.
+4. Validar crash após POST, concorrência distribuída e rollback
    Vercel↔Node sem duas autoridades e preservando TP/NEXT BUY.
 
 O processo atual pode ser construído/testado com SHADOW inerte e fixtures.

@@ -14,8 +14,10 @@ export function createFixture({ count = 18, ioMs = 1, strategyVersion, priorityP
     clients_created: 1, state_reads: 0, order_reads: 0, batch_reads: 0, market_reads: 0,
     active_io: 0, peak_io: 0, financial_writes: 0, financial_attempts: 0, control_writes: [], unexpected: [],
     full_dictionary_reads: 0, dictionary_reuses: 0 };
+  let ioSequence = 0;
   async function io() { stats.active_io++; stats.peak_io = Math.max(stats.peak_io, stats.active_io);
-    try { if (ioMs) await delay(ioMs); } finally { stats.active_io--; } }
+    const latency = typeof ioMs === "function" ? ioMs(++ioSequence) : ioMs;
+    try { if (latency) await delay(latency); } finally { stats.active_io--; } }
   for (let index = 0; index < count; index++) {
     const account = uuid("1", Math.floor(index / 2) + 1), engineId = uuid("2", index + 1), runId = uuid("3", index + 1);
     if (!tables.exchange_accounts.some(a => a.id === account)) tables.exchange_accounts.push({ id: account,

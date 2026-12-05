@@ -11,7 +11,7 @@ import { readAthTickerPrice, athTickerReadPath } from "./ath-ticker-read";
 import { buildLiveSizing, parseLiveRules, type LiveConfig, type RawLiveSymbol } from "./live-preparation";
 import { readLiveExecutorState, readLiveExecutorOrder, readLiveExecutorTrades, readLiveExecutorOrderObservation,
   readLiveExecutorOrderBatch, liveOrderBatchScope, type LiveOrderBatch,
-  createLiveExecutorOrder, cancelLiveExecutorOrder, proveLiveExecutorUnsentOrder, type LiveOrder,
+  createLiveExecutorOrder, cancelLiveExecutorOrder, proveLiveExecutorUnsentOrder, readLiveGenerationUnsentOrder, type LiveOrder,
   type LiveTrade, type LiveExecutorState } from "./live-executor-transport";
 import { loadLiveEngineExecutorStatus } from "./live-executor-health";
 import { verifiedReadRecoveryAlert, operatorRecoveryAlert, isPermissionStateReadRecovery, assertPermissionReadRecoveryOrders,
@@ -69,6 +69,10 @@ import { liveBnbFeeBalanceCheck, liveBnbFeeReserveObservation } from "./live-bnb
 import { readLiveBnbFeeAlerts } from "./live-bnb-fee-alert-read";
 import { configuredEngineSlotCount, hasCompletePhysicalSlotSet } from "./engine-slot-topology";
 import { withLiveObservationRetryBudget } from "./live-observation-retry-budget";
+import { withCoordinatorInvocation } from "../coinops-coordinator/context";
+import { claimCoordinatedRun, renewCoordinatedRun, releaseCoordinatedRun } from "../coinops-coordinator/authority-server";
+import { coordinatorAuthority } from "../coinops-coordinator/context";
+import { mayReadGenerationUnsent } from "../coinops-coordinator/unsent-recovery";
 
 type Service = ReturnType<typeof createServiceRoleClient>;
 type Symbol = string;
@@ -277,6 +281,10 @@ async function monthly(service: Service, run: Run, slots: Slot[], accounts: Acco
 }
 
 async function renewLease(service: Service, run: Run) {
+  if (process.env.COINOPS_DISTRIBUTED_AUTHORITY_ENABLED === "true") {
+    const until = await renewCoordinatedRun(service, run.id);
+    if (until) { run.lease_until = until; return; }
+  }
   const until = new Date(Date.now() + LIVE_LEASE_MS).toISOString();
   const result = await service.from("robot_v1_live_runs").update({ lease_until: until })
     .eq("id", run.id).eq("tenant_id", run.tenant_id).eq("lease_owner", run.lease_owner)
@@ -286,6 +294,10 @@ async function renewLease(service: Service, run: Run) {
 }
 
 async function claim(service: Service, runId: string): Promise<Run | null> {
+  if (process.env.COINOPS_DISTRIBUTED_AUTHORITY_ENABLED === "true") {
+    const result = await claimCoordinatedRun(service, runId);
+    if (!result.legacy) return result.run as Run | null;
+  }
   const owner = randomUUID();
   const now = new Date();
   const result = await service.from("robot_v1_live_runs")
@@ -297,6 +309,8 @@ async function claim(service: Service, runId: string): Promise<Run | null> {
 }
 
 async function release(service: Service, run: Run, error: string | null, reconciled = true) {
+  if (process.env.COINOPS_DISTRIBUTED_AUTHORITY_ENABLED === "true"
+    && await releaseCoordinatedRun(service, run.id, error, reconciled)) return;
   const result = await service.from("robot_v1_live_runs").update({ lease_owner: null,
     lease_until: null, ...(reconciled ? { last_reconciled_at: new Date().toISOString(),
       ...(run.reconciliation_checkpoint ? { reconciliation_checkpoint: null } : {}) } : {}), last_error: error })
@@ -600,6 +614,30 @@ async function reconcileOrder(service: Service, run: Run, order: Order,
       let certifiedUnsent = Boolean(order.account_order_unsent_receipt?.request_nonce
         && decision.data?.result === "PENDING" && decision.data.dispatched_at === null
         && decision.data.exchange_ack_at === null && decision.data.completed_at === null);
+      if (!decision.error && !certifiedUnsent && coordinatorAuthority() && mayReadGenerationUnsent(order, decision.data)) {
+        const native = await loadLiveEngineExecutorStatus(run);
+        if (["LIVE_EXECUTOR_ACTIVE", "LIVE_EXECUTOR_PROTECTED"].includes(native.gate)
+          && native.health?.engine_generation_unsent_protocol === 1) {
+          await renewLease(service, run);
+          try { await readLiveGenerationUnsentOrder(run, order.client_order_id, order.strategy_decision_id!); }
+          catch (error) {
+            // No durable record means this newer protocol has no evidence;
+            // only the unchanged, narrower legacy attestation may follow.
+            if (!(error instanceof AccountOrderNotSubmitted)) {
+              if (!(error instanceof Error) || error.message !== "EXECUTOR_GENERATION_UNSENT_NOT_FOUND") throw error;
+            } else {
+              await renewLease(service, run);
+              const released = await service.rpc("release_proven_unsent_account_order", {
+                p_operator_id: run.operator_id, p_account_id: run.exchange_account_id, p_engine_id: run.trading_engine_id,
+                p_client_order_id: order.client_order_id, p_lease_owner: run.lease_owner,
+                p_dispatched_at: decision.data!.dispatched_at, p_proof: error.receipt });
+              if (released.error || released.data !== true) throw new Error("COINOPS_ACCOUNT_ORDER_UNSENT_UNPROVEN");
+              order.account_order_unsent_receipt = error.receipt;
+              certifiedUnsent = true;
+            }
+          }
+        }
+      }
       const attestTp = mayAttestUnsentTakeProfit(order, decision.data);
       if (!decision.error && !certifiedUnsent && (mayAttestUnsentEntry(order, decision.data) || attestTp)) {
         const recoveryHealth = await loadLiveEngineExecutorStatus(run);
@@ -730,7 +768,8 @@ async function reconcileOrder(service: Service, run: Run, order: Order,
           order.requested_quote !== null ? amount(order.requested_quote)
             : amount(order.requested_quantity) * amount(order.price))) return order;
       }
-      throw new AccountOrderBudgetHold("COINOPS_ACCOUNT_ORDER_NOT_SUBMITTED", order.client_order_id, order.side);
+      throw new AccountOrderBudgetHold(error.receipt.reason === "EXECUTOR_GENERATION_AUTHORITY"
+        ? "COINOPS_COORDINATOR_FINANCIAL_DEFERRED" : "COINOPS_ACCOUNT_ORDER_NOT_SUBMITTED", order.client_order_id, order.side);
     }
   }
   if (observed.clientOrderId !== order.client_order_id || observed.symbol !== run.symbol
@@ -815,6 +854,9 @@ async function cancelOwnedEntry(service: Service, run: Run, order: Order, onlyUn
       ...(onlyUnfilled ? { onlyUnfilled: true } : {}) }, run);
     if (!onlyUnfilled && result.order.status !== "CANCELED") throw new Error("COINOPS_LIVE_BUY_CANCEL_UNCERTAIN");
   } catch (error) {
+    if (error instanceof AccountOrderNotSubmitted && error.receipt.reason === "EXECUTOR_GENERATION_AUTHORITY"
+      && error.receipt.action === "CANCEL_ORDER")
+      throw new AccountOrderBudgetHold("COINOPS_COORDINATOR_FINANCIAL_DEFERRED", order.client_order_id, "BUY");
     if (!onlyUnfilled) throw error;
     // A timeout is not a failed cancellation. Read the SAME order; never send
     // another cancel/create based on the error alone.
@@ -2470,7 +2512,8 @@ async function advanceLiveRunOnce(runId: string, source: string): Promise<LiveAd
  * fill and its single NEXT BUY. Each step owns a fresh lease and all financial
  * writes remain inside advanceLiveRunOnce's existing reconciler. */
 export async function advanceLiveRun(runId: string, source = "LIVE_CRON") {
-  return continueLiveAdvance(runId, source, advanceLiveRunOnce);
+  const execute = () => continueLiveAdvance(runId, source, advanceLiveRunOnce);
+  return process.env.COINOPS_DISTRIBUTED_AUTHORITY_ENABLED === "true" ? withCoordinatorInvocation(execute) : execute();
 }
 
 async function verifyPartialRecoverySource(service:Service,run:Run,ledger:Ledger,state:LiveExecutorState,
@@ -2510,7 +2553,7 @@ async function verifyPartialRecoverySource(service:Service,run:Run,ledger:Ledger
 
 /** Owner authorizes this existing partial operation; the normal leased worker
  * remains the only financial writer. No order is sent by this control action. */
-export async function authorizePartialEntryRecovery(runId:string,slotNumber:number,operationSequence:number,
+async function authorizePartialEntryRecoveryImpl(runId:string,slotNumber:number,operationSequence:number,
   userId:string,asset:V1Asset){
   assertScope();const service=createServiceRoleClient(),run=await claim(service,runId);
   if(!run)throw Error("COINOPS_PARTIAL_RECOVERY_LEASE_BUSY");
@@ -2591,7 +2634,7 @@ async function progressPartialEntryRecovery(service:Service,run:Run,ledger:Ledge
 
 /** Explicit owner instruction for ONE legacy missed operation. Financial
  * execution stays in the ordinary leased worker; no order is sent here. */
-export async function authorizeMissedMarketEntry(runId:string,slotNumber:number,operationSequence:number,
+async function authorizeMissedMarketEntryImpl(runId:string,slotNumber:number,operationSequence:number,
   userId:string,asset:V1Asset){
   assertScope();
   const service=createServiceRoleClient(),run=await claim(service,runId);
@@ -2659,6 +2702,29 @@ export async function authorizeMissedMarketEntry(runId:string,slotNumber:number,
 /** Six-hour audit reuses the same ledger/reconciliation invariants. It never
  * creates or cancels orders; critical findings turn off new BUYs in SQL. */
 export async function auditLiveRun(runId: string) {
+  const execute = () => auditLiveRunImpl(runId);
+  return process.env.COINOPS_DISTRIBUTED_AUTHORITY_ENABLED === "true" ? withCoordinatorInvocation(execute) : execute();
+}
+export async function pauseLiveRun(runId: string, userId: string, asset: V1Asset) {
+  const execute = () => pauseLiveRunImpl(runId, userId, asset);
+  return process.env.COINOPS_DISTRIBUTED_AUTHORITY_ENABLED === "true" ? withCoordinatorInvocation(execute) : execute();
+}
+export async function resumeLiveRun(runId: string, userId: string, asset: V1Asset,
+  source: "OPERATOR_CONTROL" | "VERIFIED_READ_RECOVERY" | "VERIFIED_GRID_RECOVERY" | "VERIFIED_TP_FILTER_RECOVERY" = "OPERATOR_CONTROL") {
+  const execute = () => resumeLiveRunImpl(runId, userId, asset, source);
+  return process.env.COINOPS_DISTRIBUTED_AUTHORITY_ENABLED === "true" ? withCoordinatorInvocation(execute) : execute();
+}
+export async function authorizePartialEntryRecovery(runId: string, slotNumber: number, operationSequence: number,
+  userId: string, asset: V1Asset) {
+  const execute = () => authorizePartialEntryRecoveryImpl(runId, slotNumber, operationSequence, userId, asset);
+  return process.env.COINOPS_DISTRIBUTED_AUTHORITY_ENABLED === "true" ? withCoordinatorInvocation(execute) : execute();
+}
+export async function authorizeMissedMarketEntry(runId: string, slotNumber: number, operationSequence: number,
+  userId: string, asset: V1Asset) {
+  const execute = () => authorizeMissedMarketEntryImpl(runId, slotNumber, operationSequence, userId, asset);
+  return process.env.COINOPS_DISTRIBUTED_AUTHORITY_ENABLED === "true" ? withCoordinatorInvocation(execute) : execute();
+}
+async function auditLiveRunImpl(runId: string) {
   assertScope();
   const service = createServiceRoleClient();
   const lookup = await service.from("robot_v1_live_runs").select("*").eq("id", runId)
@@ -2758,7 +2824,7 @@ export async function auditLiveRun(runId: string) {
 
 /** Stop new entries for one engine, never a whole Binance account. Resident
  * TPs remain in place; the paused run stays in the reconciliation worker. */
-export async function pauseLiveRun(runId: string, userId: string, asset: V1Asset) {
+async function pauseLiveRunImpl(runId: string, userId: string, asset: V1Asset) {
   assertScope();
   const service = createServiceRoleClient();
   const lookup = await service.from("robot_v1_live_runs").select("*").eq("id", runId)
@@ -3186,7 +3252,7 @@ async function assertResetAuditReplayRecovery(service: Service, run: Run, incide
     || previousCreated > completed || completed > created) return fail();
 }
 
-export async function resumeLiveRun(runId: string, userId: string, asset: V1Asset,
+async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
   source: "OPERATOR_CONTROL" | "VERIFIED_READ_RECOVERY" | "VERIFIED_GRID_RECOVERY" | "VERIFIED_TP_FILTER_RECOVERY" = "OPERATOR_CONTROL") {
   assertScope();
   const service = createServiceRoleClient();

@@ -37,8 +37,14 @@ export function dataIoCategory(input: RequestInfo | URL, init?: RequestInit): Da
     const headers = new Headers(init?.headers ?? request?.headers);
     const method = (init?.method ?? request?.method ?? "GET").toUpperCase();
     if (headers.get(method === "GET" || method === "HEAD" ? "accept-profile" : "content-profile") !== "coinops") return null;
-    const name = url.pathname.slice("/rest/v1/".length);
+    let name = url.pathname.slice("/rest/v1/".length);
     if (!/^(?:rpc\/)?[a-z0-9_]+$/.test(name)) return null;
+    // Restricted wrappers change authorization, not the measured work. Keep
+    // the same fixed categories without recording RPC arguments or identities.
+    if (/^rpc\/coordinator_(?:read_live_ledger_snapshot_compact_v4|read_executor_engine_binding)$/.test(name))
+      name = name.replace("rpc/coordinator_", "rpc/");
+    else if (name === "coordinator_slot_gain_totals") name = "robot_v1_slot_gain_totals";
+    else if (["coordinator_account_executor_connections", "coordinator_executor_shards"].includes(name)) name = "executor_shards";
     if (/^(?:rpc\/)?(?:read_live_ledger_snapshot(?:_compact(?:_v[0-9]+)?)?|robot_v1_(?:live_(?:runs|slots|orders|events|preparations)|slot_gain_totals))$/.test(name)) return "LEDGER";
     if (/^(?:rpc\/read_executor_engine_binding|operators|exchange_accounts|trading_engines|executor_shards)$/.test(name)) return "ROUTING";
     if (/^(?:account_quote_caps|robot_v1_.*(?:capital|contribution).*)$/.test(name)) return "CAPITAL";

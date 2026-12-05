@@ -1,0 +1,54 @@
+[Unit]
+Description=CoinOps restricted canonical LIVE coordinator
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+
+[Service]
+Type=simple
+User=coinops-coordinator
+Group=coinops-coordinator
+WorkingDirectory=/opt/coinops-coordinator/current
+EnvironmentFile=/etc/coinops/live-coordinator.env
+# Public, immutable release/hash/session-path metadata; never a credential.
+EnvironmentFile=/opt/coinops-coordinator/current/deployment.env
+ExecStartPre=/usr/bin/env -i PATH=/usr/bin:/bin /usr/local/lib/coinops-coordinator/node-v24.21.0/bin/node /usr/local/lib/coinops-coordinator/releases/${COINOPS_COORDINATOR_RELEASE}/deploy/runtime-preflight.mjs /opt/coinops-coordinator/current ${COINOPS_COORDINATOR_RELEASE} ${COINOPS_COORDINATOR_BUNDLE_SHA256}
+ExecStart=/usr/bin/flock --no-fork --nonblock /var/lib/coinops-live-coordinator/coordinator.lock /usr/local/lib/coinops-coordinator/node-v24.21.0/bin/node /opt/coinops-coordinator/current/runtime/src/runner.mjs --run
+Restart=on-failure
+RestartSec=15s
+# A stop must drain the canonical operation and its fencing; never kill it at
+# an arbitrary deadline or launch a second owner while the first is in flight.
+TimeoutStopSec=infinity
+KillSignal=SIGTERM
+SendSIGKILL=no
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SocketBindDeny=any
+ReadWritePaths=/var/lib/coinops-live-coordinator
+ReadOnlyPaths=/tmp /var/tmp
+InaccessiblePaths=-/opt/coinops -/opt/coinops-executor -/var/lib/coinops-live-executor -/etc/coinops/live-executor.env -/etc/coinops/account-registry.json -/etc/coinops-executor
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=coinops-live-coordinator
+
+[Install]
+WantedBy=multi-user.target

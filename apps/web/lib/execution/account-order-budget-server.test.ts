@@ -12,7 +12,7 @@ function fixture(options: { busy?: number; acquireError?: boolean; recordError?:
   releaseError?: boolean; responses?: string[]; successor?: boolean; latency?: number;
   minimumValidityMs?: number; recordLatency?: number; observationLag?: number; reservationShortAfterRefresh?: boolean;
   startsAt?: number; latencies?: number[]; observationOffset?: number; releaseLatency?: number; deadlineMs?: number;
-  intervalMs?: number } = {}) {
+  intervalMs?: number; nativeCoordinator?: boolean } = {}) {
   let now = options.startsAt ?? Date.parse("2026-10-04T18:58:18Z"), owner: string | null = null;
   const deadline = options.deadlineMs === undefined ? undefined : now + options.deadlineMs;
   let acquired = 0, reads = 0, records = 0, reserves = 0, busy = options.busy ?? 0;
@@ -42,6 +42,14 @@ function fixture(options: { busy?: number; acquireError?: boolean; recordError?:
     }
   }
   const service = { from: (table: string) => new Query(table), rpc: async (name: string, args: any) => {
+    if (name === "coordinator_release_account_order_budget_probe") {
+      assert.equal(options.nativeCoordinator, true);
+      assert.equal(args.p_operator_id, "op"); assert.equal(args.p_account_id, "account");
+      releases.push({ operator_id: args.p_operator_id, exchange_account_id: args.p_account_id, lease_owner: args.p_lease_owner });
+      events.push("RELEASE");
+      if (!options.releaseError && owner === args.p_lease_owner) owner = null;
+      return { error: options.releaseError ? { message: "db" } : null, data: !options.releaseError };
+    }
     if (name === "reserve_account_order_budget") {
       reserves++; events.push("RESERVE");
       return { error: null, data: { code: "PASS", operatorId: "op", accountId: "account", engineId: "engine",
@@ -63,6 +71,7 @@ function fixture(options: { busy?: number; acquireError?: boolean; recordError?:
   } };
   class Clock extends Date { constructor(value: string | number = now) { super(value); } static now() { return now; } }
   const dependencies: Record<string, any> = {
+    "../coinops-coordinator/context.ts": { coordinatorActor: () => ({ actor: options.nativeCoordinator ? "NODE_COORDINATOR" : "VERCEL" }) },
     "./engine-slot-topology.ts": topology,
     "node:crypto": { randomUUID: () => `owner-${acquired}-${reads}` },
     "node:timers/promises": { setTimeout: async (ms: number) => { assert.equal(owner, null); events.push(`WAIT:${ms}`); now += ms; } },
@@ -102,6 +111,12 @@ function fixture(options: { busy?: number; acquireError?: boolean; recordError?:
       trading_engine_id: "engine", symbol: "BTCBRL", quote_asset: "BRL" }, "C2-fixture-2-B-0123456789abcd", "BUY", "lease", true),
     events, releases, get owner() { return owner; }, get reads() { return reads; }, get records() { return records; }, get acquired() { return acquired; } };
 }
+
+test("native coordinator releases only its owned account probe through the scoped RPC, without table UPDATE permission", async () => {
+  const f = fixture({ nativeCoordinator: true, responses: ["NETWORK"] });
+  await assert.rejects(f.collect()); assert.equal(f.releases.length, 1); assert.equal(f.owner, null);
+  assert.deepEqual(Object.keys(f.releases[0]).sort(), ["exchange_account_id", "lease_owner", "operator_id"]);
+});
 
 test("interval-boundary rejection releases only own lease before cooldown and fresh successful retry", async () => {
   const f = fixture({ responses: ["EXECUTOR_ACCOUNT_ORDER_BUDGET_UNKNOWN", "OK"] });

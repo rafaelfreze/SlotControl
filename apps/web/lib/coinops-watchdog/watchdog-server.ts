@@ -2,10 +2,12 @@ import { createServiceRoleClient } from "@/lib/supabase/service-role";
 import { getCoinOpsServiceTenantId, getSupabaseDataSchema } from "@/lib/supabase/env";
 import { advanceLiveRun } from "@/lib/execution/robot-v1-live-server";
 import { shardedEngineMap } from "@/lib/execution/sharded-engine-map";
+import { withCoordinatorActor } from "@/lib/coinops-coordinator/context";
 import { criticalAlertsForRun, evaluateFastRun, type FastAccount, type FastAlert, type FastEngine, type FastOrder,
   type FastRun, type FastSlot, type FastPreparation } from "./watchdog-policy";
 import { completeWatchdogRows } from "./watchdog-read";
 import { readPartialTpCheckpointProof } from "./partial-tp-proof";
+import { loadCoordinatorRollbackRuns, planCoordinatorRollback } from "./coordinator-rollback";
 
 type Service = ReturnType<typeof createServiceRoleClient>;
 type ScopedRun = FastRun & { product_id: string; tenant_id: string; user_id: string;
@@ -87,7 +89,7 @@ async function claimRecovery(service: Service, incident: Incident, now: number) 
 
 /** DB-only normal path. The existing engine worker is called only for a
  * debounced, proven stale run; it owns all Binance reconciliation and writes. */
-export async function runServerWatchdog() {
+export async function runServerWatchdog(auditFallback: (run: () => Promise<Response>) => Promise<Response>) {
   if (getSupabaseDataSchema() !== "coinops" || !getCoinOpsServiceTenantId())
     throw new Error("COINOPS_WATCHDOG_SCOPE_INVALID");
   const service = createServiceRoleClient();
@@ -250,17 +252,38 @@ export async function runServerWatchdog() {
         blocked: 0, stale: 0, candidates: [] as typeof findings };
     }
   }));
-  // Never perform Binance REST during a healthy check. Only a stale, eligible
-  // engine may enter the existing lease-protected reconciliation path.
-  const candidates = shardResults.flatMap((item) => item.candidates
+  // Normal all-Node operation keeps the DB-only check. A deliberately rolled
+  // back engine can use the same cron after its owner is switched to Vercel.
+  const stale = shardResults.flatMap((item) => item.candidates
     .sort((a, b) => {
       const attempted = (candidate: typeof a) => Date.parse(open.find((incident) =>
         incident.incident_key === `${candidate.run.id}:${candidate.finding.code}`)
         ?.last_recovery_attempt_at ?? "1970-01-01T00:00:00Z");
       return attempted(a) - attempted(b);
     }).slice(0, 2));
-  const recoveries = await shardedEngineMap(candidates, (item) => item.shardId, 2,
-    async (item) => {
+  const discovered = await loadCoordinatorRollbackRuns({ primary: process.env.COINOPS_COORDINATOR_PRIMARY_ENABLED === "true",
+    authority: process.env.COINOPS_DISTRIBUTED_AUTHORITY_ENABLED === "true",
+    read: () => service.rpc("read_live_coordinator_fallback_runs", { p_tenant_id: tenantId }, { get: true })
+      .abortSignal(AbortSignal.timeout(5000)) });
+  if (discovered.error) console.error(JSON.stringify({ event: "COINOPS_WATCHDOG_FALLBACK", code: "COINOPS_WATCHDOG_FALLBACK_DISCOVERY_FAILED" }));
+  const availableShards = new Set(shardResults.filter(item => !["OFFLINE", "DEGRADED"].includes(item.state)).map(item => item.shardId));
+  const minute = Math.floor(now / 60_000);
+  const plan = planCoordinatorRollback(discovered.runs, findings, stale, availableShards, minute);
+  const work = [...plan.stale.map(item => ({ item, rollback: false })), ...plan.rollback.map(item => ({ item, rollback: true }))];
+  const reconcile = () => shardedEngineMap(work, ({ item }) => item.shardId, 4,
+    async ({ item, rollback }) => {
+      if (rollback) {
+        try {
+          const result = await withCoordinatorActor("VERCEL", false,
+            () => advanceLiveRun(item.run.id, "WATCHDOG_COORDINATOR_ROLLBACK"));
+          return { status: result.status };
+        } catch (error) {
+          const code = error instanceof Error && /^COINOPS_[A-Z0-9_]+$/.test(error.message)
+            ? error.message : "COINOPS_WATCHDOG_FALLBACK_FAILED";
+          console.error(JSON.stringify({ event: "COINOPS_WATCHDOG_FALLBACK", shardId: item.shardId, code }));
+          return { status: "FAILED", code };
+        }
+      }
       const incident = open.find((entry) => entry.shard_id === item.shardId
         && entry.incident_key === `${item.run.id}:${item.finding.code}`);
       if (!incident || !await claimRecovery(service, incident, now)) return { status: "SKIPPED" };
@@ -287,8 +310,25 @@ export async function runServerWatchdog() {
           .eq("incident_id", incident.incident_id).is("resolved_at", null);
         return { status: "BLOCKED_SAFE", code };
       }
-    }, Math.floor(now / 60_000));
-  return { status: shardResults.some((item) => item.state !== "HEALTHY") ? "ATTENTION" : "HEALTHY",
+    }, plan.rollback.length ? 0 : minute);
+  type Report = Awaited<ReturnType<typeof reconcile>>[number];
+  let recoveries: Report[], fallback: Report[];
+  if (plan.rollback.length) {
+    // Preserve the existing live-execution heartbeat only for observed Vercel
+    // fallback work. The audit never creates another reconciler invocation.
+    const response = await auditFallback(async () => {
+      const reports = await reconcile();
+      const selected = reports.slice(plan.stale.length);
+      return Response.json({ recoveries: reports.slice(0, plan.stale.length), reports: selected },
+        { status: selected.some(report => report.status === "FAILED") ? 503 : 200 });
+    });
+    const details = await response.json() as { recoveries: Report[]; reports: Report[] };
+    recoveries = details.recoveries;
+    fallback = details.reports;
+  } else { recoveries = await reconcile(); fallback = []; }
+  return { status: discovered.error || fallback.some(item => item.status === "FAILED")
+      || shardResults.some((item) => item.state !== "HEALTHY") ? "ATTENTION" : "HEALTHY",
     checkedAt: new Date(now).toISOString(), durationMs: Date.now() - started,
-    shards: shardResults.map(({ candidates: _candidates, ...item }) => item), recoveries };
+    shards: shardResults.map(({ candidates: _candidates, ...item }) => item), recoveries,
+    ...(discovered.error || fallback.length ? { coordinatorFallback: { discoveryFailed: discovered.error, reports: fallback } } : {}) };
 }

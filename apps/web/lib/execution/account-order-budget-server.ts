@@ -10,6 +10,7 @@ import type { AccountBudgetReservation } from "./account-order-budget-permit.ts"
 import type { AccountOrderBudget } from "./account-order-budget.ts";
 import { resolveExecutorForEngine } from "./executor-shards-server.ts";
 import { validateEngineSlotCount } from "./engine-slot-topology.ts";
+import { coordinatorActor } from "../coinops-coordinator/context.ts";
 
 type Service = ReturnType<typeof createServiceRoleClient>;
 const code = "COINOPS_ACCOUNT_ORDER_BUDGET_UNKNOWN";
@@ -225,9 +226,12 @@ export async function collectAccountOrderBudget(service: Service, operatorId: st
       if (!recorded) {
         // Compare-and-set only OUR probe lease. Never release another worker,
         // order permit, run lease or reservation; failure stays fail-closed.
-        const released = await service.from("account_order_budget_probe_leases")
-          .update({ expires_at: new Date().toISOString() }).eq("operator_id", operatorId)
-          .eq("exchange_account_id", accountId).eq("lease_owner", leaseOwner);
+        const released = coordinatorActor().actor === "NODE_COORDINATOR"
+          ? await service.rpc("coordinator_release_account_order_budget_probe", {
+            p_operator_id: operatorId, p_account_id: accountId, p_lease_owner: leaseOwner })
+          : await service.from("account_order_budget_probe_leases")
+            .update({ expires_at: new Date().toISOString() }).eq("operator_id", operatorId)
+            .eq("exchange_account_id", accountId).eq("lease_owner", leaseOwner);
         if (released.error) throw new Error(code);
       }
     }

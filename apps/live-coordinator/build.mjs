@@ -79,7 +79,9 @@ export async function buildPublicBundle({ repositoryRoot, entry, output, revisio
     if (specifier === "server-only") { files.set("canonical/server-only.mjs", Buffer.from("export {};\n")); return "canonical/server-only.mjs"; }
     if (specifier === "next" || specifier.startsWith("next/")) throw Error("COORDINATOR_NEXT_FRAMEWORK_FORBIDDEN");
     if (specifier.startsWith("node:")) {
-      if (!["node:crypto", "node:async_hooks", "node:net", "node:util", "node:timers/promises"].includes(specifier))
+      const privateSessionIo = from === "apps/web/lib/coinops-coordinator/scoped-auth-session.ts"
+        && ["node:fs", "node:fs/promises", "node:path"].includes(specifier);
+      if (!privateSessionIo && !["node:crypto", "node:async_hooks", "node:net", "node:util", "node:timers/promises"].includes(specifier))
         throw Error("COORDINATOR_NODE_IMPORT_DENIED");
       return null;
     }

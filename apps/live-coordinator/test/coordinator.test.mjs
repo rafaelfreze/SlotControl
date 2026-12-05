@@ -14,7 +14,7 @@ const ticket = (patch = {}) => ({ tenantId: scope.tenantId, shardId: scope.shard
   source: "NODE_COORDINATOR", expiresAt: new Date(Date.now() + 180_000).toISOString(), ...patch });
 function fixture(patch = {}, options = {}) {
   const effects = [], events = [];
-  const adapter = { protocol: 1, capabilities: { financialFencing: 1, nativeGenerationFencing: 1, scopedDatabaseCredential: 1 },
+  const adapter = { protocol: 1, fixtureOnly: true, capabilities: { financialFencing: 1, nativeGenerationFencing: 1, scopedDatabaseCredential: 1 },
     observe: async () => { effects.push("observe"); return { status: "OBSERVED" }; },
     assertLiveReadiness: async () => { effects.push("readiness"); return true; },
     execute: async () => { effects.push("execute"); return { status: "COMPLETED" }; },

@@ -5,6 +5,8 @@ import { getCoinOpsServiceTenantId, getSupabaseDataSchema } from "../supabase/en
 import { createServiceRoleClient } from "../supabase/service-role";
 import { recordVerifiedReadRecovery } from "../coinops-watchdog/watchdog-recovery-audit";
 import { liveCronLog } from "./live-cron-log-policy";
+import { coordinatorActor, withCoordinatorActor } from "../coinops-coordinator/context";
+import { createScopedCoordinatorClient } from "../coinops-coordinator/scoped-client";
 
 const headers = { "cache-control": "no-store" };
 
@@ -12,7 +14,7 @@ const headers = { "cache-control": "no-store" };
  * run's canonical lease remain global/exact in the reconciler. An HTTP caller
  * cannot select this option: existing routes deliberately pass no partition. */
 export async function handleLiveCron(request: Request, mode: "EXECUTION" | "MONITOR",
-  partition?: { executorShardId: string }) {
+  partition?: { executorShardId: string; engineIds?: readonly string[] }) {
   const secret = process.env.CRON_SECRET;
   if (!secret || request.headers.get("authorization") !== `Bearer ${secret}`)
     return Response.json({ error: "UNAUTHORIZED" }, { status: 401, headers });
@@ -20,10 +22,30 @@ export async function handleLiveCron(request: Request, mode: "EXECUTION" | "MONI
     return Response.json({ status: "DISABLED", mode }, { headers });
   if (getSupabaseDataSchema() !== "coinops" || !getCoinOpsServiceTenantId())
     return Response.json({ error: "COINOPS_LIVE_SCHEMA_SCOPE_INVALID" }, { status: 503, headers });
+  return executeLivePartition(mode, partition, createServiceRoleClient());
+}
+
+/** Internal native entry, never an HTTP route. It requires the restricted
+ * machine provider and cannot accept a caller-provided client, role or secret. */
+export async function executeLiveCoordinatorPartition(partition: { executorShardId: string; engineIds: readonly string[] }, signal: AbortSignal) {
+  if (process.env.COINOPS_COORDINATOR_MODE !== "LIVE" || process.env.COINOPS_DISTRIBUTED_AUTHORITY_ENABLED !== "true"
+    || process.env.SUPABASE_SERVICE_ROLE_KEY || getSupabaseDataSchema() !== "coinops"
+    || partition.executorShardId !== process.env.COINOPS_COORDINATOR_SHARD_ID)
+    throw Error("COINOPS_COORDINATOR_BOOTSTRAP_DENIED");
+  return withCoordinatorActor("NODE_COORDINATOR", false,
+    () => executeLivePartition("EXECUTION", partition, createScopedCoordinatorClient()), signal);
+}
+
+async function executeLivePartition(mode: "EXECUTION" | "MONITOR",
+  partition: { executorShardId: string; engineIds?: readonly string[] } | undefined,
+  service: ReturnType<typeof createServiceRoleClient>) {
   if (partition && !/^executor-\d{2}$/.test(partition.executorShardId))
     return Response.json({ error: "COINOPS_LIVE_SHARD_SCOPE_INVALID" }, { status: 503, headers });
+  if (partition?.engineIds && (partition.engineIds.length > 1000 || new Set(partition.engineIds).size !== partition.engineIds.length
+    || partition.engineIds.some(id => !/^[a-f0-9-]{36}$/i.test(id))))
+    return Response.json({ error: "COINOPS_LIVE_SHARD_SCOPE_INVALID" }, { status: 503, headers });
+  if (partition?.engineIds?.length === 0) return Response.json({ status: "NO_ASSIGNED_ENGINES", mode, reports: [] }, { headers });
   try {
-    const service = createServiceRoleClient();
     const operators = await service.from("operators").select("id")
       .eq("tenant_id", getCoinOpsServiceTenantId()).eq("status", "ACTIVE");
     if (operators.error || !operators.data) throw new Error("COINOPS_LIVE_OPERATOR_DISCOVERY_FAILED");
@@ -31,6 +53,7 @@ export async function handleLiveCron(request: Request, mode: "EXECUTION" | "MONI
     const engineQuery = service.from("trading_engines").select("id,operator_id,exchange_account_id,executor_shard_id")
       .in("operator_id", operators.data.map((operator) => operator.id))
       .eq("environment", "REAL").eq("status", "ACTIVE");
+    if (partition?.engineIds) engineQuery.in("id", [...partition.engineIds]);
     const engines = await (partition ? engineQuery.eq("executor_shard_id", partition.executorShardId) : engineQuery);
     if (engines.error || !engines.data) throw new Error("COINOPS_LIVE_ENGINE_DISCOVERY_FAILED");
     if (partition && engines.data.some((engine) => engine.executor_shard_id !== partition.executorShardId))
@@ -57,9 +80,14 @@ export async function handleLiveCron(request: Request, mode: "EXECUTION" | "MONI
     const reports = await shardedEngineMap(runs,
       (run) => run.executor_shard_id ?? `unassigned:${run.exchange_account_id}`, 4, async (run) => {
       try {
+        if (process.env.COINOPS_DISTRIBUTED_AUTHORITY_ENABLED === "true" && coordinatorActor().signal?.aborted)
+          return { ...run, run_id: run.id, status: "DEFERRED", code: "COINOPS_COORDINATOR_DRAIN_REQUESTED" };
         if (!run.executor_shard_id) throw new Error("COINOPS_EXECUTOR_SHARD_REQUIRED");
         if (runCounts.get(run.trading_engine_id) !== 1) throw new Error("COINOPS_LIVE_DUPLICATE_ENGINE_RUN");
-        const reconciled = mode === "EXECUTION" ? await advanceLiveRun(run.id) : await auditLiveRun(run.id);
+        const execute = () => mode === "EXECUTION" ? advanceLiveRun(run.id) : auditLiveRun(run.id);
+        const reconciled = process.env.COINOPS_DISTRIBUTED_AUTHORITY_ENABLED === "true"
+          ? await withCoordinatorActor(coordinatorActor().actor, mode === "MONITOR", execute)
+          : await execute();
         if (mode === "EXECUTION" && reconciled.status === "OK" && run.status === "ACTIVE") {
           const alert = await service.from("robot_v1_live_alerts").select("code,details")
             .eq("trading_engine_id", run.trading_engine_id)

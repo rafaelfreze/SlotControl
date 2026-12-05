@@ -493,7 +493,7 @@ NEXT_PUBLIC_ é público e nunca recebe credencial. Nunca copie secret produtivo
 Toda nova regra operacional, estado de slot, tipo de ordem, mecanismo de execução, regime, meta, aporte, reciclagem, proteção ou comportamento que possa alterar decisões do robô deve ser incorporado à camada de auditoria/relatórios na mesma entrega, com testes correspondentes. Nova regra sem observabilidade/exportação = tarefa incompleta.
 
 - Central: `/relatorios`; exports autenticados em `/api/coinops-reports`, sempre no escopo de produto, tenant e usuário com RLS.
-- Contrato versionado: `apps/web/lib/coinops-reports`, `report_version = 33`, com topologia canônica por engine, progresso cooperativo sem fabricar reconciliação, observação própria coerente de ordens/fills, roteamento e isolamento por shard, evidência de atribuição/retry do trading, proteção da pausa intencional, auditoria final imutável e marcos históricos de reset sem reemissão. Declaração de identidade não substitui certificação de runtime, credencial e capacidade; ausência de evidência não é READY. Ao mudar semântica ou formato, versionar e atualizar fontes, regras, checks, CSV/JSON, documentação e testes juntos.
+- Contrato versionado: `apps/web/lib/coinops-reports`, `report_version = 34`, com topologia canônica por engine, progresso cooperativo sem fabricar reconciliação, observação própria coerente de ordens/fills, roteamento e isolamento por shard, evidência de atribuição/retry do trading, proteção da pausa intencional, auditoria final imutável e marcos históricos de reset sem reemissão, autoridade distribuída por motor e supervisão técnica por partição. Declaração de identidade não substitui certificação de runtime, credencial e capacidade; ausência de evidência não é READY. Ao mudar semântica ou formato, versionar e atualizar fontes, regras, checks, CSV/JSON, documentação e testes juntos.
 - Aporte aplicado ao slot da NEXT BUY: o reconciliador oficial pode atualizar quantidade no mesmo preço somente após prova de aporte, BUY sem fills, caps sincronizados e suporte `ONLY_NEW`. OPEN/TP nunca são ampliados; fill concorrente vence a substituição. Ver `docs/COINOPS_NEXT_BUY_CAPITAL_REFRESH.md`. Não usar cancelamento manual, MARKET complementar ou outra implementação de estratégia.
 - Preservar identidade física de slots, histórico imutável, separação SHADOW/TESTNET/REAL e origem da evidência. Lacunas históricas, snapshots atuais e ambiguidades devem ser explícitos; não transformar ausência de evidência em PASS ou zero.
 - Relatório é somente leitura. Nunca iniciar execução, reconciliação com escrita em exchange ou operação financeira para gerar relatório/smoke.
@@ -533,6 +533,25 @@ Componentes-base, templates e páginas legadas herdam a regra. Master e cliente 
 
 ### Continuidade — referência Hostinger (30/10/2026)
 Preservar os modos de consentimento válidos por site, inclusive Google Consent Mode avançado já existente: defaults negados, ads_data_redaction, sem cookies publicitários ou IDs de clique antes do aceite. Meta e demais tecnologias opcionais dependem da autorização aplicável. Não substituir silenciosamente o modo avançado por bloqueio total e não copiar carregamento presumido do Hostinger. A coleta operacional própria continua separada, agregada, com recibo efêmero/deduplicação e retry finito, sem identificar visitantes e sem bloquear WhatsApp. Labels, metas, campanhas e orçamentos permanecem intocados.
+
+## Coordenação econômica V7 — contrato de transição
+
+- A implementação Node não prova que o handoff ocorreu. Confirmar o assignment
+  persistido por engine/run e a geração/barreira efetivamente observadas antes
+  de afirmar fonte LIVE ou retirar o cron Vercel.
+- Autoridade compartilhada usa lease canônica, handle opaco e geração crescente;
+  DML financeiro e POST/DELETE nativos aplicam fencing. Flags/capabilities locais
+  não substituem esses controles. Nunca limpar lease ou atribuir por UPDATE.
+- Node usa somente sessões Auth técnicas restritas CoinOps por tenant/shard;
+  service_role/signing key do Platform nunca vai para VPS. Grants/RLS e bindings
+  são independentes para writer e executor-fence.
+- Depois do cutover, novas ativações prístinas ativam e atribuem atomicamente;
+  ACTIVE sem assignment não é adotado por retry. O Watchdog executa fallback
+  somente quando o control plane atribuiu explicitamente a fonte VERCEL; a
+  frota all-NODE não ganha um segundo loop financeiro permanente.
+- Preservar supervisão independente, report v34, recovery durável de resposta
+  pré-POST perdida e encerramento gracioso. Procedimento, certificação e rollback:
+  `docs/COINOPS_COORDINATOR_HANDOFF_V7.md`.
 
 ## Meta acumulativa REAL — decisão de 03/11/2026
 

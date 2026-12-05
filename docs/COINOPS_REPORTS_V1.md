@@ -1,5 +1,16 @@
 # CoinOps — relatórios auditáveis (runbook histórico)
 
+O contrato v34 acrescenta a linha `COORDINATOR_AUTHORITY_SNAPSHOT` a
+`ENGINE_ISOLATION.csv` e ao dataset `engine_isolation` do JSON. A leitura
+ADMIN lista a atribuição e a fonte efetiva de cada motor selecionado, a geração,
+o vencimento da lease, a confirmação nativa persistida e o último ciclo técnico
+da sua partição Node, quando aplicável. A leitura é agrupada por escopo e não
+executa o coordenador. O horário `snapshot_at` identifica dados atuais,
+independentemente do período financeiro selecionado. O estado do Watchdog
+financeiro e a cobertura dos TPs continuam nas verificações próprias.
+Permits, hashes, identificadores de detentor de lease e segredos ficam fora
+da exportação. Snapshots históricos conservam sua versão e seus fatos originais.
+
 O contrato v33 registra BNB baixo como aviso e preserva os registros históricos
 de retenção de entradas. As taxas são contabilizadas pelo ativo de comissão
 confirmado em cada fill.

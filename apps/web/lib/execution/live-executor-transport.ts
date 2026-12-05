@@ -7,6 +7,7 @@ import type { EngineContext } from "./operator-context.ts";
 import { resolveExecutorForEngine, withExecutorShard, type ExecutorEngineResolver } from "./executor-shards-server.ts";
 import { accountBudgetPermitHeaders, type AccountBudgetReservation } from "./account-order-budget-permit.ts";
 import { AccountOrderNotSubmitted, signAccountOrderUnsentProof, verifyAccountOrderUnsentProof } from "./account-order-unsent-proof.ts";
+import { coordinatorAuthority, coordinatorNativeHeaders } from "../coinops-coordinator/context.ts";
 
 export type ExecutorEngineScope = Pick<EngineContext, "operator_id" | "exchange_account_id" | "trading_engine_id" | "symbol" | "quote_asset">
   & { slot_count?: unknown; config?: unknown; engine?: { slot_count?: unknown; config?: unknown } };
@@ -76,11 +77,22 @@ async function request<T>(path: string, input: Record<string, unknown>, key: str
     throw new AccountOrderNotSubmitted(verifyAccountOrderUnsentProof(secret, proof, proofScope, body));
   }
   for (const [name, value] of Object.entries(permit)) headers.set(name, value);
-  const response = await fetcher(`${base}${path}`, { method: "POST", cache: "no-store",
+  if (["/v1/create-order", "/v1/cancel-order", "/v1/admin/engine-generation-barrier", "/v1/read-generation-unsent"].includes(path))
+    for (const [name, value] of Object.entries(coordinatorNativeHeaders(String(input.trading_engine_id), target.shardId)))
+      headers.set(name, value);
+  const response = await fetcher(`${base}${path}`, { method: "POST", cache: "no-store", redirect: "error",
     headers, body,
     signal: AbortSignal.timeout(path === "/v1/state" ? 25_000 : 35_000) });
   const payload = await response.json().catch(() => ({})) as T & { error?: string; unsent_proof?: unknown; read_evidence?: unknown };
   if (!response.ok) {
+    if (["/v1/create-order", "/v1/cancel-order"].includes(path) && payload.unsent_proof) {
+      const receipt = verifyAccountOrderUnsentProof(secret, payload.unsent_proof, proofScope, body);
+      if (receipt.reason === "EXECUTOR_GENERATION_AUTHORITY") {
+        if (receipt.action !== (path === "/v1/create-order" ? "CREATE_ORDER" : "CANCEL_ORDER")
+          || receipt.error_code !== payload.error) throw Error("EXECUTOR_UNSENT_PROOF_INVALID");
+        throw new AccountOrderNotSubmitted(receipt);
+      }
+    }
     const rejectedBeforePost = response.status === 403
       && ["EXECUTOR_ACCOUNT_ORDER_BUDGET_PERMIT_DENIED", "EXECUTOR_QUOTE_BALANCE_INSUFFICIENT"].includes(payload.error ?? "")
       || response.status === 503 && (payload.error === "EXECUTOR_BNB_FEE_RESERVE_MISSING" && input.side === "BUY"
@@ -96,15 +108,35 @@ async function request<T>(path: string, input: Record<string, unknown>, key: str
     throw new ExecutorHttpError(code, response.status,
       code === "EXECUTOR_PRODUCTION_PERMISSION_READ_UNAVAILABLE" ? payload.read_evidence : undefined);
   }
+  const returnedScope = path === "/v1/admin/engine-generation-barrier"
+    ? (payload as Record<string, unknown>).scope as Record<string, unknown> | undefined : payload as Record<string, unknown>;
   for (const field of ["operator_id", "exchange_account_id", "trading_engine_id", "environment", "symbol", "quote_asset"])
-    if ((payload as Record<string, unknown>)[field] !== input[field]) throw new Error("EXECUTOR_RESPONSE_SCOPE_MISMATCH");
+    if (returnedScope?.[field] !== input[field]) throw new Error("EXECUTOR_RESPONSE_SCOPE_MISMATCH");
+  if (path === "/v1/admin/engine-generation-barrier") {
+    const ack = payload as Record<string, unknown>, authority = coordinatorAuthority();
+    if (!authority || ack.protocol !== 1 || ack.settled !== true || !Number.isSafeInteger(ack.barrier_sequence)
+      || Number(ack.barrier_sequence) < 1 || ack.generation !== authority.generation || ack.owner_id !== authority.owner_id
+      || ack.source !== authority.source || ack.control !== authority.control
+      || returnedScope?.run_id !== authority.run_id || returnedScope?.tenant_id !== authority.tenant_id
+      || returnedScope?.executor_shard_id !== authority.shard_id) throw Error("COINOPS_COORDINATOR_NATIVE_ACK_REQUIRED");
+  }
   if (target.shardId !== "executor-01"
-    && (payload as Record<string, unknown>).executor_shard_id !== target.shardId)
+    && returnedScope?.executor_shard_id !== target.shardId)
     throw new Error("EXECUTOR_RESPONSE_SHARD_MISMATCH");
   if (path === "/v1/prove-unsent-order") {
     const value = payload as T & { order?: unknown; unsent_proof?: unknown };
     if (value.order !== null) throw new Error("COINOPS_LIVE_SUBMISSION_OUTCOME_UNKNOWN");
     throw new AccountOrderNotSubmitted(verifyAccountOrderUnsentProof(secret, value.unsent_proof, proofScope, body));
+  }
+  if (path === "/v1/read-generation-unsent") {
+    const value = payload as T & { origin_body_sha256?: string; unsent_proof?: unknown };
+    const receipt = verifyAccountOrderUnsentProof(secret, value.unsent_proof, proofScope, body);
+    const authority = coordinatorAuthority();
+    if (!authority || receipt.reason !== "EXECUTOR_GENERATION_AUTHORITY" || receipt.action !== input.origin_action
+      || receipt.origin_decision_id !== input.origin_decision_id || receipt.origin_run_id !== authority.run_id
+      || receipt.origin_body_sha256 !== value.origin_body_sha256 || !/^[a-f0-9]{64}$/.test(value.origin_body_sha256 ?? ""))
+      throw Error("EXECUTOR_UNSENT_PROOF_INVALID");
+    throw new AccountOrderNotSubmitted(receipt);
   }
   return payload;
 }
@@ -117,7 +149,26 @@ export async function proveLiveExecutorUnsentOrder(engine: ExecutorEngineScope, 
     clientOrderId, dispatched_at: dispatchedAt, side, purpose: side === "BUY" ? "ENTRY" : "TP" }, clientOrderId, fetcher, resolver);
 }
 
+/** Read an immutable native rejection after its response was lost. An absent
+ * record is NOT proof of non-submission. The executor verifies the original
+ * HMAC evidence, journal, ownership and a fresh Binance observation under the
+ * current generation before issuing a new receipt. Never retries trading. */
+export async function readLiveGenerationUnsentOrder(engine: ExecutorEngineScope, clientOrderId: string,
+  decisionId: string, action: "CREATE_ORDER" | "CANCEL_ORDER" = "CREATE_ORDER",
+  fetcher?: typeof fetch, resolver?: ExecutorEngineResolver) {
+  const requestId = randomUUID(), key = `GENERATION_UNSENT:${requestId}`;
+  return request<never>("/v1/read-generation-unsent", { ...executorContext(engine, decisionId, key),
+    request_id: requestId, clientOrderId, origin_action: action, origin_decision_id: decisionId }, key, fetcher, resolver);
+}
+
 const readKey = () => `COINOPS:REAL:READ:${randomUUID()}`;
+/** Metadata handoff only. Native verifies the restricted control-plane proof,
+ * drains old writes, fsyncs its generation and ACKs PostgreSQL itself. */
+export async function installLiveCoordinatorBarrier(engine: ExecutorEngineScope,
+  fetcher: typeof fetch = fetch, resolver: ExecutorEngineResolver = resolveExecutorForEngine) {
+  const requestId = randomUUID(), key = `GENERATION_BARRIER:${requestId}`;
+  return request("/v1/admin/engine-generation-barrier", { ...executorContext(engine, requestId, key), request_id: requestId }, key, fetcher, resolver);
+}
 async function readWithRetry<T>(path: "/v1/health" | "/v1/state" | "/v1/query-order" | "/v1/trades" | "/v1/observe-order",
   input: (key: string) => Record<string, unknown>, engine: ExecutorEngineScope, fetcher: typeof fetch = fetch,
   resolver: ExecutorEngineResolver = resolveExecutorForEngine): Promise<T> {

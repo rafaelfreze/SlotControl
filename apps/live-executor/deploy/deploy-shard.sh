@@ -39,7 +39,11 @@ git --git-dir="$repo" merge-base --is-ancestor "$revision" refs/remotes/origin/m
 release=/opt/coinops/releases/$revision
 if [[ ! -d $release ]]; then
   staging=$(mktemp -d /opt/coinops/releases/.staging.XXXXXX)
-  (umask 022; git --git-dir="$repo" archive "$revision" apps/live-executor apps/web/lib/execution | tar -x -C "$staging")
+  runtime_paths=(apps/live-executor apps/web/lib/execution)
+  if git --git-dir="$repo" cat-file -e "$revision:apps/web/lib/coinops-coordinator/scoped-auth-session.ts" 2>/dev/null; then
+    runtime_paths+=(apps/web/lib/coinops-coordinator/scoped-auth-session.ts)
+  fi
+  (umask 022; git --git-dir="$repo" archive "$revision" "${runtime_paths[@]}" | tar -x -C "$staging")
   printf '%s\n' "$revision" > "$staging/REVISION"
   chmod -R u=rwX,go=rX "$staging"
   runtime_preflight "$staging" || fail 'CANDIDATE_SERVICE_IMPORT_FAILED'

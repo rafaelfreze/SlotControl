@@ -2,13 +2,23 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 
 type Scope = { operator_id: string; exchange_account_id: string; trading_engine_id: string;
   executor_shard_id: string; environment: string; symbol: string; clientOrderId: string; decision_id: string; request_nonce: string };
-type Receipt = Scope & { protocol: 1; outcome: "NOT_SUBMITTED"; bodyHash: string; observedAt: number };
+type Receipt = Scope & { protocol: 1; outcome: "NOT_SUBMITTED"; bodyHash: string; observedAt: number;
+  reason?: "EXECUTOR_GENERATION_AUTHORITY"; action?: "CREATE_ORDER" | "CANCEL_ORDER"; error_code?: string;
+  origin_body_sha256?: string; origin_run_id?: string; origin_decision_id?: string };
 export type UnsentProof = { receipt: string; signature: string };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const sign = (secret: string, encoded: string) => createHmac("sha256", secret)
   .update(`COINOPS_ORDER_NOT_SUBMITTED_V1\n${encoded}`).digest("hex");
 function valid(receipt: Receipt, scope: Scope, hash: string, now: number) {
+  const generation = receipt?.reason === "EXECUTOR_GENERATION_AUTHORITY"
+    && ["CREATE_ORDER", "CANCEL_ORDER"].includes(receipt.action ?? "")
+    && ["EXECUTOR_GENERATION_AUTHORITY_UNAVAILABLE", "EXECUTOR_GENERATION_PROOF_ABSENT", "EXECUTOR_GENERATION_EXPIRED_OR_FENCED",
+      "EXECUTOR_GENERATION_HANDOFF_PENDING", "EXECUTOR_GENERATION_STALE"].includes(receipt.error_code ?? "");
   return receipt?.protocol === 1 && receipt.outcome === "NOT_SUBMITTED" && receipt.environment === "REAL"
+    && (receipt.reason === undefined && receipt.action === undefined && receipt.error_code === undefined || generation)
+    && (receipt.origin_body_sha256 === undefined && receipt.origin_run_id === undefined && receipt.origin_decision_id === undefined
+      || generation && /^[a-f0-9]{64}$/.test(receipt.origin_body_sha256 ?? "")
+        && UUID.test(receipt.origin_run_id ?? "") && receipt.origin_decision_id === scope.decision_id)
     && scope.environment === "REAL" && receipt.bodyHash === hash && /^[a-f0-9]{64}$/.test(hash)
     && Object.entries(scope).every(([key, value]) => receipt[key as keyof Scope] === value)
     && [receipt.operator_id, receipt.exchange_account_id, receipt.trading_engine_id].every((id) => UUID.test(id))

@@ -5,9 +5,10 @@ import { loadLiveProductionSnapshot } from "@/lib/execution/live-preparation-ser
 import { getCoinOpsServiceTenantId, getSupabaseDataSchema, getSupabaseEnv } from "@/lib/supabase/env";
 import { loadOperatorRegistry } from "@/lib/execution/operator-context-server";
 import { selectedReportEngines } from "./engine-report-scope";
-import type { createServiceRoleClient } from "@/lib/supabase/service-role";
+import { createServiceRoleClient } from "@/lib/supabase/service-role";
 import { resolveEngineContext } from "@/lib/execution/operator-context";
 import { validateEngineIsolationRows } from "./engine-isolation-audit";
+import { validateCoordinatorAuthorityRows } from "./coordinator-authority-audit";
 import {
   readScopedPages, ReportSourceError, validateReportScope,
   type RawReportSources, type ReportFilters, type ReportReadClient, type ReportScope, type SourceDefinition, type SourceRow,
@@ -36,7 +37,7 @@ function assertFilters(filters: ReportFilters) {
 }
 
 /** Uses the signed-in user's anonymous-key client: RLS stays active throughout. */
-async function authenticatedContext(): Promise<{ client: ReportReadClient; scope: ReportScope }> {
+async function authenticatedContext(): Promise<{ client: ReportReadClient; scope: ReportScope; permitsAdminEvidence: boolean }> {
   const { supabaseUrl } = getSupabaseEnv();
   if (getSupabaseDataSchema() !== "coinops" || new URL(supabaseUrl).hostname !== "otdfpmsegjxpqrzisfmi.supabase.co") {
     throw new ReportSourceError("COINOPS_REPORT_BACKEND_INVALID");
@@ -55,7 +56,8 @@ async function authenticatedContext(): Promise<{ client: ReportReadClient; scope
   if (error || typeof productId !== "string" || rows.some((row) => row.product_id !== productId || row.tenant_id !== tenantId || row.user_id !== user.id)) {
     throw new ReportSourceError("COINOPS_REPORT_SCOPE_UNAVAILABLE", 403);
   }
-  return { client: client as unknown as ReportReadClient, scope: validateReportScope({ productId, tenantId, userId: user.id }) };
+  return { client: client as unknown as ReportReadClient, scope: validateReportScope({ productId, tenantId, userId: user.id }),
+    permitsAdminEvidence: user.app_metadata?.coinops_role !== "VIEWER" };
 }
 
 function source(columns: string, order: string[], options: Partial<SourceDefinition> = {}): SourceDefinition {
@@ -65,7 +67,7 @@ function ids(rows: SourceRow[], key = "id") { return rows.flatMap((row) => typeo
 
 export async function loadRawReportSources(filters: ReportFilters): Promise<RawReportSources> {
   assertFilters(filters);
-  const { client, scope } = await authenticatedContext();
+  const { client, scope, permitsAdminEvidence } = await authenticatedContext();
   const registry = await loadOperatorRegistry(client as unknown as ReturnType<typeof createServiceRoleClient>,
     { product_id: scope.productId, tenant_id: scope.tenantId, user_id: scope.userId }, true);
   const reportEngines = selectedReportEngines(registry, filters);
@@ -94,6 +96,23 @@ export async function loadRawReportSources(filters: ReportFilters): Promise<RawR
         sources.engine_isolation = []; break;
       }
       sources.engine_isolation.push(...validateEngineIsolationRows(evidence.data, registry, page));
+    }
+    if (permitsAdminEvidence && registry.operator.status === "ACTIVE" && requested.length) {
+      sources.coordinator_authority = [];
+      try {
+        const service = createServiceRoleClient(3_000);
+        for (let offset = 0; offset < requested.length; offset += 100) {
+          const page = requested.slice(offset, offset + 100);
+          const evidence = await service.rpc("read_coordinator_authority_report", { p_tenant_id: scope.tenantId,
+            p_product_id: scope.productId, p_user_id: scope.userId, p_operator_id: registry.operator.id, p_engine_ids: page }, { get: true });
+          if (evidence.error) throw new Error("COINOPS_REPORT_COORDINATOR_UNAVAILABLE");
+          sources.coordinator_authority.push(...validateCoordinatorAuthorityRows(evidence.data, registry, scope, page));
+        }
+      } catch {
+        sources.coordinator_authority = [];
+        incompleteSources.push("coordinator_authority:unavailable");
+        warnings.push("A leitura da autoridade dos coordenadores ficou indisponível. Confira a fonte antes de concluir sobre o estado dos executores.");
+      }
     }
   }
 

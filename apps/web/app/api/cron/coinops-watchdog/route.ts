@@ -6,14 +6,16 @@ import { auditOperationalCron } from "@/lib/coinops-observability/job-audit-serv
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const preferredRegion = "gru1";
-export const maxDuration = 60;
+// A coordinated rollback can run an explicitly assigned Vercel partition
+// here once the independent LIVE cron has been retired.
+export const maxDuration = 300;
 
 async function runCron(request: NextRequest) {
   if (!process.env.CRON_SECRET
     || request.headers.get("authorization") !== `Bearer ${process.env.CRON_SECRET}`)
     return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401 });
   try {
-    const result = await runServerWatchdog();
+    const result = await runServerWatchdog((run) => auditOperationalCron(request, "live-execution", run));
     // Informational collector supervision is isolated from engine health/recovery.
     const assetHealthCollector = await monitorAssetHealthCollector()
       .catch(() => ({ status: "UNAVAILABLE", code: "ASSET_COLLECTOR_UNAVAILABLE" }));

@@ -46,10 +46,14 @@ public_code_permissions() {
   chmod go+x "$repo" "$repo/apps" "$repo/apps/web" "$repo/apps/web/lib" "$repo/apps/live-executor" || return 1
   [[ -z $(find "$repo/apps/live-executor/src" "$repo/apps/web/lib/execution" -type l -print -quit) ]] || return 1
   find "$repo/apps/live-executor/src" "$repo/apps/web/lib/execution" -type d -exec chmod go+rx {} + || return 1
+  if [[ -d $repo/apps/web/lib/coinops-coordinator ]]; then
+    [[ ! -L $repo/apps/web/lib/coinops-coordinator ]] || return 1
+    chmod go+x "$repo/apps/web/lib/coinops-coordinator" || return 1
+  fi
   while IFS= read -r -d '' file; do
     [[ -f $repo/$file && ! -L $repo/$file ]] || return 1
     chmod go+r "$repo/$file" || return 1
-  done < <(git -C "$repo" ls-files -z -- apps/live-executor/src apps/live-executor/package.json apps/web/lib/execution)
+  done < <(git -C "$repo" ls-files -z -- apps/live-executor/src apps/live-executor/package.json apps/web/lib/execution apps/web/lib/coinops-coordinator/scoped-auth-session.ts)
 }
 health_matches() {
   local expected=$1 attempt health_file
@@ -80,7 +84,11 @@ rollback() {
 # Validate the exact candidate while the established executor keeps running.
 # Public source is world-readable; no env, vault or runtime state enters stage.
 staging=$(mktemp -d /opt/coinops/.legacy-preflight.XXXXXX)
-(umask 022; git -C "$repo" archive "$revision" apps/live-executor apps/web/lib/execution | tar -x -C "$staging")
+runtime_paths=(apps/live-executor apps/web/lib/execution)
+if git -C "$repo" cat-file -e "$revision:apps/web/lib/coinops-coordinator/scoped-auth-session.ts" 2>/dev/null; then
+  runtime_paths+=(apps/web/lib/coinops-coordinator/scoped-auth-session.ts)
+fi
+(umask 022; git -C "$repo" archive "$revision" "${runtime_paths[@]}" | tar -x -C "$staging")
 chmod -R u=rwX,go=rX "$staging"
 runtime_preflight "$staging" || fail 'CANDIDATE_SERVICE_IMPORT_FAILED'
 public_code_permissions || fail 'CURRENT_CODE_PERMISSIONS_FAILED'

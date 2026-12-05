@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { assertOperationalEnvironment } from "@/lib/execution/testnet-policy";
 import { NextRequest, NextResponse } from "next/server";
+import { activateCoordinatedCycle, assertCoordinatedActiveRetry } from "@/lib/coinops-coordinator/activation-server";
 
 import { syncInactiveBinanceAccount } from "@/lib/execution/binance-account-registry-server";
 import { requireAccountIdentityBinding } from "@/lib/execution/binance-identity-server";
@@ -509,7 +510,10 @@ export async function POST(request: NextRequest) {
     if (input.action !== "ACTIVATE" || engine.legacy_compatible
       || process.env.COINOPS_LIVE_CRON_ENABLED !== "true")
       throw new Error("COINOPS_ENGINE_ACTIVATION_DENIED");
-    if (run.status === "ACTIVE") return json({ status: "ALREADY_ACTIVE", cycleId: run.id });
+    if (run.status === "ACTIVE") {
+      await assertCoordinatedActiveRetry(scope.service, run.id, engine);
+      return json({ status: "ALREADY_ACTIVE", cycleId: run.id });
+    }
     if (run.status !== "PREPARING" || run.last_error)
       throw new Error("COINOPS_ENGINE_NOT_READY");
     const capRead = await scope.service.from("account_quote_caps")
@@ -575,7 +579,7 @@ export async function POST(request: NextRequest) {
     const health = await loadLiveEngineExecutorStatus(engine);
     if (health.gate !== "LIVE_EXECUTOR_ACTIVE")
       throw new Error("COINOPS_ENGINE_EXECUTOR_NOT_ACTIVE");
-    const activated = await scope.service.rpc("activate_robot_v1_live_cycle", { p_run_id: run.id });
+    const activated = await activateCoordinatedCycle(scope.service, run.id, engine);
     if (activated.error || activated.data?.status !== "ACTIVE")
       throw new Error("COINOPS_ENGINE_ACTIVATION_FAILED");
     // Activation can already consume most of this request's 60-second budget.

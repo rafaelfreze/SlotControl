@@ -48,7 +48,8 @@ function normalizeOrder(payload, clientOrderId, engine = null) {
  * exchange host, asset, or client order namespace from arbitrary callers. */
 export class BinanceLiveTransport {
   constructor({ apiKey, apiSecret, fetcher = fetch, now = Date.now, engine = null, ownershipEvidence = null,
-    requireSelfTradePrevention = false, beforeOrderSubmit = null }) {
+    requireSelfTradePrevention = false, beforeOrderSubmit = null,
+    beforeFinancialDispatch = null, assertFinancialDispatch = null }) {
     if (!apiKey || !apiSecret) throw new ExecutorRejection("EXECUTOR_BINANCE_CREDENTIALS_MISSING", 503);
     this.apiKey = apiKey;
     this.apiSecret = apiSecret;
@@ -62,7 +63,10 @@ export class BinanceLiveTransport {
     // payload. Both old and new engines must be certified before sharing a pair.
     this.requireSelfTradePrevention = requireSelfTradePrevention;
     this.beforeOrderSubmit = beforeOrderSubmit;
+    this.beforeFinancialDispatch = beforeFinancialDispatch;
+    this.assertFinancialDispatch = assertFinancialDispatch;
     this.orderPostAttempted = false;
+    this.orderMutationAttempted = false;
     this.observedOrderIdentities = new Map();
   }
 
@@ -76,14 +80,18 @@ export class BinanceLiveTransport {
 
   async signed(method, path, fields = {}) {
     if (this.offset === null) this.offset = (await this.reads.getServerTime()) - this.now();
+    const financial = (method === "POST" || method === "DELETE") && path === "/api/v3/order";
+    if (financial && this.beforeFinancialDispatch) await this.beforeFinancialDispatch();
     const params = new URLSearchParams({ ...fields, recvWindow: "5000", timestamp: String(this.now() + this.offset) });
     params.set("signature", createHmac("sha256", this.apiSecret).update(params.toString()).digest("hex"));
     // Final synchronous gate AFTER all clock reads and immediately before
     // fetch. A fenced old request cannot wake up and POST after attestation.
     if (method === "POST" && path === "/api/v3/order") {
       if (this.beforeOrderSubmit) this.beforeOrderSubmit();
-      this.orderPostAttempted = true;
     }
+    if (financial && this.assertFinancialDispatch) this.assertFinancialDispatch();
+    if (financial) this.orderMutationAttempted = true;
+    if (method === "POST" && path === "/api/v3/order") this.orderPostAttempted = true;
     let response;
     try {
       response = await this.fetcher(`${BASE}${path}${method === "GET" ? `?${params}` : ""}`, {
@@ -443,6 +451,9 @@ export class BinanceLiveTransport {
         symbol, orderId: String(orderId), origClientOrderId: clientOrderId,
         ...(onlyUnfilled || current.status === "NEW" ? { cancelRestrictions: "ONLY_NEW" } : {}) });
     } catch (error) {
+      // A typed local gate denied BEFORE the DELETE fetch. Do not relabel it
+      // as an ambiguous exchange cancellation or discard its unsent evidence.
+      if (error instanceof ExecutorPreDispatchRejection && !this.orderMutationAttempted) throw error;
       if (!onlyUnfilled) throw error;
       // A lost DELETE acknowledgement is observed by exact order identity;
       // no retry DELETE or replacement order is authorized here.

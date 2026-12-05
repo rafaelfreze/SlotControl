@@ -9,6 +9,12 @@ import { observeOperationalJob, type JobAudit } from "../coinops-observability/j
 
 const endpoint = "https://otdfpmsegjxpqrzisfmi.supabase.co/rest/v1/robot_v1_live_orders?private=never-store";
 const options: RequestInit = { headers: { "accept-profile": "coinops" } };
+test("restricted coordinator wrappers retain the canonical ledger/routing categories without storing identifiers", () => {
+  for (const [resource, category] of [["rpc/coordinator_read_live_ledger_snapshot_compact_v4", "LEDGER"],
+    ["coordinator_slot_gain_totals", "LEDGER"], ["rpc/coordinator_read_executor_engine_binding", "ROUTING"],
+    ["coordinator_account_executor_connections", "ROUTING"], ["coordinator_executor_shards", "ROUTING"]])
+    assert.equal(dataIoCategory(`https://otdfpmsegjxpqrzisfmi.supabase.co/rest/v1/${resource}?private=never-store`, options), category);
+});
 const bytes = (text: string) => new TextEncoder().encode(text);
 const metric = async <T,>(work: () => Promise<T>) => {
   const scope = createDataIoScope(), result = await runWithDataIoScope(scope, work);

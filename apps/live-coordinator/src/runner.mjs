@@ -1,5 +1,5 @@
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { readCoordinatorConfig } from "./config.mjs";
+import { readCoordinatorConfig, COORDINATOR_PROTOCOL, COORDINATOR_FIXTURE_PROTOCOL } from "./config.mjs";
 import { createCoordinator } from "./coordinator.mjs";
 import { verifyBundle } from "./bundle-integrity.mjs";
 import { readOnlyFetch } from "./read-only-fetch.mjs";
@@ -22,9 +22,13 @@ if (process.argv.length !== 3 || !["--verify", "--once", "--run"].includes(comma
       if (config.release !== bundle.manifest.revision) throw Error("COORDINATOR_RELEASE_MISMATCH");
       if (config.mode === "SHADOW") globalThis.fetch = readOnlyFetch(globalThis.fetch);
       const canonical = await import(pathToFileURL(bundle.entry).href);
-      if (canonical.COORDINATOR_ADAPTER_PROTOCOL !== 1 || typeof canonical.createCoordinatorAdapter !== "function")
+      if (![COORDINATOR_PROTOCOL, COORDINATOR_FIXTURE_PROTOCOL].includes(canonical.COORDINATOR_ADAPTER_PROTOCOL)
+        || typeof canonical.createCoordinatorAdapter !== "function"
+        || config.mode === "LIVE" && canonical.COORDINATOR_ADAPTER_PROTOCOL !== COORDINATOR_PROTOCOL)
         throw Error("COORDINATOR_CANONICAL_ADAPTER_INVALID");
       const adapter = await canonical.createCoordinatorAdapter({ scope: config.scope, release: config.release });
+      if (adapter?.protocol !== canonical.COORDINATOR_ADAPTER_PROTOCOL || config.mode === "LIVE" && adapter.fixtureOnly === true)
+        throw Error("COORDINATOR_CANONICAL_ADAPTER_INVALID");
       worker = createCoordinator({ config, adapter, event: value => process.stdout.write(JSON.stringify(value) + "\n") });
       if (command === "--once") {
         const result = await worker.tick(); await worker.stop();

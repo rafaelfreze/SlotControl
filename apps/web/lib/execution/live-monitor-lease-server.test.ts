@@ -11,6 +11,9 @@ import * as readErrors from "./live-read-error.ts";
 import { isConfirmedFilledSnapshotRace } from "./live-order-snapshot-race.ts";
 import { assertStrategyBuyPrice, assertStrategyTakeProfitPrice } from "./strategy-price-invariant.ts";
 import * as liveAudit from "./live-audit-event.ts";
+import * as liveLedgerDictionary from "./live-ledger-dictionary-scope.ts";
+import { marketEntryIntent } from "./market-entry-policy.ts";
+import { partialEntryRecoveryIntent } from "./partial-entry-recovery.ts";
 
 type Row = Record<string, any>;
 type Write = { table: string; values: Row; filters: Row; affected: number };
@@ -123,11 +126,24 @@ function fixture(options: Options = {}) {
       single: async () => response(true), maybeSingle: async () => response(true),
       then: (resolve: (value: unknown) => unknown) => Promise.resolve(response()).then(resolve) };
     return query;
-  }, rpc: () => assert.fail("A monitor must not call a financial RPC") };
+  }, rpc(name: string, params: Row, flags: { get: boolean }) {
+    assert.equal(name, "read_live_ledger_snapshot_compact_v4", "A monitor must not call a financial RPC");
+    assert.deepEqual(flags, { get: true });
+    assert.deepEqual(params, { p_run_id: run.id, p_tenant_id: scope.tenant_id, p_engine_id: scope.trading_engine_id });
+    return { abortSignal: async () => ({ status: 200, error: null, data: {
+      slots, accounts, orders: orders.map(row => ({ ...row, config_snapshot_ref: 0 })),
+      transport_version: 4, dictionary_sha256: "a".repeat(64), dictionary_unchanged: false,
+      dictionary_scope: { run_id: run.id, tenant_id: scope.tenant_id, trading_engine_id: scope.trading_engine_id },
+      order_configs: [[null, null, null]], price_sources: [], priority_assignments: [],
+    } }) };
+  } };
   const observedTp = { symbol: "SOLUSDT", side: "SELL" as const, orderId: "exchange-tp", id: "exchange-tp",
     clientOrderId: "owned:tp", status: "NEW", price: 11, originalQuantity: 1, executedQuantity: 0 };
   const dependencies: Record<string, unknown> = {
     "./live-audit-event": liveAudit,
+    "./live-ledger-dictionary-scope": liveLedgerDictionary,
+    "./market-entry-policy": { marketEntryIntent },
+    "./partial-entry-recovery": { partialEntryRecoveryIntent },
     "./engine-slot-topology": slotTopology,
     "./live-account-budget-alert": { resolveAccountBudgetAlert, AccountBudgetAlertResolutionError },
     "node:crypto": { randomUUID: () => "audit-lease" },

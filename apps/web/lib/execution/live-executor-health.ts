@@ -27,6 +27,8 @@ export type LiveExecutorHealth = {
   account_order_budget_enforced?: boolean;
   unsent_recovery_protocol?: number;
   unsent_tp_recovery_protocol?: number;
+  engine_generation_fence_protocol?: number;
+  engine_generation_unsent_protocol?: number;
   entry_market_protocol?: number;
   order_cap_alignment_protocol?: number;
   partial_entry_recovery_protocol?: number;

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { activateCoordinatedCycle } from "@/lib/coinops-coordinator/activation-server";
 
 import { loadLiveEngineExecutorStatus } from "@/lib/execution/live-executor-health";
 import { resolveOperatorEngine } from "@/lib/execution/operator-context-server";
@@ -92,7 +93,7 @@ export async function POST(request: NextRequest) {
       || state.open_orders.some((order) => order.clientOrderId?.startsWith(liveEngineOrderPrefix(engine))))
       throw new Error("COINOPS_LIVE_EXCHANGE_GATE_DENIED");
     await reserveEngineCapacity(service, engine.trading_engine_id, engine.exchange_account_id);
-    const run = await service.rpc("activate_robot_v1_live_cycle", { p_run_id: runs.data[0].id });
+    const run = await activateCoordinatedCycle(service, runs.data[0].id, engine);
     if (run.error || !run.data || run.data.id !== runs.data[0].id || run.data.status !== "ACTIVE")
       throw new Error("COINOPS_LIVE_ACTIVATION_FAILED");
     return NextResponse.json({ status: "ACTIVE", asset, cycle_id: runs.data[0].id }, { headers });

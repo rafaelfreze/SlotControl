@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { AUTHORITY_SOURCE, COORDINATOR_PROTOCOL, validateAuthority, validateScope } from "./config.mjs";
+import { AUTHORITY_SOURCE, COORDINATOR_PROTOCOL, COORDINATOR_FIXTURE_PROTOCOL, validateAuthority, validateScope } from "./config.mjs";
 
 const codeOf = error => error instanceof Error && /^(?:COINOPS|COORDINATOR)_[A-Z0-9_]{1,100}$/.test(error.message)
   ? error.message : "COORDINATOR_CYCLE_FAILED";
@@ -10,16 +10,19 @@ const safeStatus = value => typeof value === "string" && /^[A-Z][A-Z0-9_]{0,79}$
 export function createCoordinator({ config, adapter, ownerId = randomUUID(), now = Date.now,
   event = () => {}, timers = { setTimeout, clearTimeout } }) {
   const scope = validateScope(config.scope);
+  const perEngine = adapter?.protocol === COORDINATOR_PROTOCOL;
   if (!["SHADOW", "LIVE"].includes(config.mode) || !/^[a-f0-9]{40}$/.test(config.release ?? "")
     || !Number.isSafeInteger(config.intervalMs) || config.intervalMs < 1
     || !Number.isSafeInteger(config.cycleTimeoutMs) || config.cycleTimeoutMs < 1
-    || !Number.isSafeInteger(config.renewEveryMs) || config.renewEveryMs < 1
-    || adapter?.protocol !== COORDINATOR_PROTOCOL || typeof adapter.observe !== "function")
+    || !perEngine && (!Number.isSafeInteger(config.renewEveryMs) || config.renewEveryMs < 1)
+    || ![COORDINATOR_PROTOCOL, COORDINATOR_FIXTURE_PROTOCOL].includes(adapter?.protocol)
+    || config.mode === "SHADOW" && typeof adapter.observe !== "function")
     throw Error("COORDINATOR_ADAPTER_INVALID");
   if (config.mode === "LIVE" && (adapter.capabilities?.financialFencing !== 1
     || adapter.capabilities?.nativeGenerationFencing !== 1 || adapter.capabilities?.scopedDatabaseCredential !== 1
     || typeof adapter.execute !== "function" || typeof adapter.assertLiveReadiness !== "function"
-    || ["acquire", "renew", "assert", "release"].some(name => typeof adapter.authority?.[name] !== "function")))
+    || (perEngine ? adapter.capabilities?.sharedAuthority !== 1
+      : adapter.fixtureOnly !== true || ["acquire", "renew", "assert", "release"].some(name => typeof adapter.authority?.[name] !== "function"))))
     throw Error("COORDINATOR_FENCING_REQUIRED");
   let phase = "IDLE", inFlight = null, scheduler = null, controller = null, running = false, stopping = false;
   let cycles = 0, lastStatus = null;
@@ -59,6 +62,15 @@ export function createCoordinator({ config, adapter, ownerId = randomUUID(), now
       if (await adapter.assertLiveReadiness({ scope, release: config.release, signal: controller.signal }) !== true)
         throw Error("COORDINATOR_LIVE_NOT_CERTIFIED");
       checkAborted();
+      if (perEngine) {
+        // Protocol2 delegates the explicit partition to the canonical loop.
+        // It claims/renews/barriers/releases each engine itself. A shard-wide
+        // ticket here would be fictitious authority and must never be created.
+        phase = "EXECUTING";
+        const result = await adapter.execute({ scope, release: config.release,
+          source: AUTHORITY_SOURCE, signal: controller.signal });
+        checkAborted(); outcome = safeStatus(result?.status); return finalResult = { status: outcome };
+      }
       phase = "ACQUIRING";
       const acquired = await adapter.authority.acquire({ scope, ownerId, source: AUTHORITY_SOURCE,
         release: config.release, signal: controller.signal });

@@ -67,7 +67,8 @@ async function sqlService(db,metrics,{sqlDelayMs=0,crashAfterSync=null,crashAfte
     // a separately loaded worker later uses the same durable database.
     if(interruption?.stopped)return await new Promise(()=>{});
     metrics.sql++;const started=Date.now();
-    if(sqlDelayMs)await new Promise(r=>setTimeout(r,sqlDelayMs));
+    const delayMs=typeof sqlDelayMs==="function"?sqlDelayMs(metrics.sql):sqlDelayMs;
+    if(delayMs)await new Promise(r=>setTimeout(r,delayMs));
     try{return postgrestValue((await db.query(sql,args)).rows);}
     finally{metrics.sqlElapsedMs+=Date.now()-started;}
   };
@@ -92,8 +93,19 @@ async function sqlService(db,metrics,{sqlDelayMs=0,crashAfterSync=null,crashAfte
           }else rows=await query(`update coinops.${identifier(table)} set ${keys.map(key=>`${identifier(key)}=${param(encoded(key,values[key]))}`).join(",")}${where} returning *`,args);
         }else if(remove)rows=await query(`delete from coinops.${identifier(table)}${where} returning *`,args);
         else{
-          if(countWanted)count=Number((await query(`select count(*)::int n from coinops.${identifier(table)}${where}`,args))[0].n);
-          rows=head?[]:await query(`select ${selected} from coinops.${identifier(table)}${where}${ordering.length?` order by ${ordering.join(",")}`:""}${limit!==null?` limit ${limit}`:""}${start?` offset ${start}`:""}`,args);
+          const range=`${ordering.length?` order by ${ordering.join(",")}`:""}${limit!==null?` limit ${limit}`:""}${start?` offset ${start}`:""}`;
+          const source=`coinops.${identifier(table)}${where}`;
+          if(countWanted&&head){count=Number((await query(`select count(*)::int n from ${source}`,args))[0].n);rows=[];}
+          else if(countWanted){
+            // A PostgREST page and its exact count share a statement snapshot.
+            // Split SQL calls would invent mismatches while siblings settle fills.
+            const paired=await query(`with matching as materialized (select * from ${source}),
+              tally as (select count(*)::int as fixture_count from matching)
+              select page.*,tally.fixture_count from tally left join lateral
+                (select ${selected},true as fixture_row from matching${range}) page on true`,args);
+            count=paired[0].fixture_count;
+            rows=paired.flatMap(({fixture_row,fixture_count,...row})=>fixture_row?[row]:[]);
+          }else rows=head?[]:await query(`select ${selected} from ${source}${range}`,args);
         }
         if(single&&rows.length>1||single==="single"&&rows.length!==1)return {data:null,error:{code:"PGRST116",message:"cardinality"},count,status:406};
         return {data:single?rows[0]??null:rows,error:null,count,status:200};
@@ -117,13 +129,14 @@ async function sqlService(db,metrics,{sqlDelayMs=0,crashAfterSync=null,crashAfte
       update(data){values=data;return chain;},delete(){remove=true;return chain;},
       single:()=>execute("single"),maybeSingle:()=>execute("maybe"),then:(done,fail)=>execute(false).then(done,fail)};
     return chain;
-  },async rpc(name,input){
+  },rpc(name,input){
     identifier(name);metrics.rpc[name]=(metrics.rpc[name]??0)+1;
     const entries=Object.entries(input??{}),args=entries.map(([,value])=>encodedRpc(value));
     const expression=`coinops.${identifier(name)}(${entries.map(([key],i)=>`${identifier(key)}=>$${i+1}`).join(",")})`;
     const scalar=new Set(["acquire_account_order_budget_probe","record_account_order_budget_sample","reserve_account_order_budget",
-      "acknowledge_account_order_budget","record_live_reconciliation_checkpoint"]);
-    try{
+      "acknowledge_account_order_budget","record_live_reconciliation_checkpoint","read_live_ledger_snapshot_compact_v4",
+      "read_executor_engine_binding","adopt_cumulative_slot_goal"]);
+    const execute=async()=>{try{
       const rows=await query(scalar.has(name)?`select ${expression} v`:`select * from ${expression}`,args);
       if(interruption&&name===interruption.rpc&&++interruption.count===interruption.after){
         interruption.stopped=true;interruption.signal({rpc:name,durableCount:interruption.count});
@@ -133,7 +146,8 @@ async function sqlService(db,metrics,{sqlDelayMs=0,crashAfterSync=null,crashAfte
       if(name==="credit_robot_v1_live_closed_slot"&&++durableCredits===crashAfterCredit){crashAfterCredit=null;throw new Error("OFFLINE_CRASH_AFTER_DURABLE_CREDIT");}
       return {data:scalar.has(name)?rows[0].v:rows,error:null};
     }catch(error){if(error.message.startsWith("OFFLINE_CRASH_"))throw error;
-      metrics.sqlErrors.push({rpc:name,code:error.code,message:error.message});return {data:null,error:{code:error.code,message:error.message}};}
+      metrics.sqlErrors.push({rpc:name,code:error.code,message:error.message});return {data:null,error:{code:error.code,message:error.message}};}};
+    return Object.assign(execute(),{abortSignal(){return this;}});
   }};
 }
 const encodedRpc=value=>value!==null&&typeof value==="object"?JSON.stringify(value):value;
@@ -195,8 +209,10 @@ function endpointWeight(url,method){
 export async function createFullAdvanceFixture({slotCount=50,slotCapital=22,fillCount=0,monthlyTarget=3,
   failPermissionSnapshots=0,failOrderQueries=[],marketPrice=501,fillNewBuyCount=0,sqlDelayMs=0,httpDelayMs=0,
   crashAfterSync=null,crashAfterCredit=null,inventoryMarkets=["BTCBRL","BTCUSDT","SOLBRL","SOLUSDT"],budgetWindowFailures=0,
-  newBuyFillMode="full",binanceClockOffsetMs=0,clockReadFailures=false,interruptAfter=null,globalOrderLimit=null,reuseFeeQuoteFor25=false}={}){
+  newBuyFillMode="full",binanceClockOffsetMs=0,clockReadFailures=false,interruptAfter=null,globalOrderLimit=null,reuseFeeQuoteFor25=false,
+  simulateIpWeightLimit=null}={}){
   assert.ok(globalOrderLimit===null||Number.isSafeInteger(globalOrderLimit)&&globalOrderLimit>0);
+  assert.ok(simulateIpWeightLimit===null||Number.isSafeInteger(simulateIpWeightLimit)&&simulateIpWeightLimit>0);
   const f=await createHundredFillFixture({slotCount,slotCapital,fillCount,monthlyTarget,normalSpacingRate:.02,
     postAthSpacingRate:.03,gainRate:.03,clockFollowsModel:false,progressCheckpoint:true,sqlLatencyMs:0,exchangeLatencyMs:0});
   const temporary=await mkdtemp(join(root,"tools/testing/.full-advance-offline-"));
@@ -259,6 +275,8 @@ export async function createFullAdvanceFixture({slotCount=50,slotCapital=22,fill
   for(const name of ["coinops.acquire_account_order_budget_probe","coinops.record_account_order_budget_sample","coinops.reserve_account_order_budget"])
     await f.db.exec(sqlFunction(budgetMigration,name));
   await f.db.exec(read("supabase/migrations/20261016193756_prove_partial_tp_reconciliation_checkpoint.sql"));
+  await f.db.exec(read("supabase/migrations/20261205145500_coinops_executor_binding_snapshot.sql"));
+  await f.db.exec(read("supabase/migrations/20261103110000_cumulative_slot_goals.sql"));
   const engine={...f.engine,execution_allowed:true,is_legacy_default:false,legacy_ownership:false,kill_switch:false,
     account_kill_switch:false,global_kill_switch:false,credential_ref:credentialRef,executor_profile:"coinops-fixed-ip",
     account_cap_quote:slotCount*slotCapital+275,max_order_quote:slotCount*slotCapital};
@@ -275,6 +293,8 @@ export async function createFullAdvanceFixture({slotCount=50,slotCapital=22,fill
   const requestContext=new AsyncLocalStorage();
   const clockReads=new Map(),budgetClockStarts=new Set();let executorSequence=0;
   const failures=new Set(failOrderQueries.map(slot=>String(1000+slot*2+1)));
+  const orderReadFaults=new Map();
+  const chargedPrivateWeight=new Map();
   const tradeFor=order=>order.trades??(Number(order.executedQty)>0?[{id:Number(order.orderId),orderId:Number(order.orderId),
     qty:order.executedQty,quoteQty:order.cummulativeQuoteQty,commission:order.side==="SELL"?".00000001":"0",commissionAsset:"BNB",isBuyer:order.side==="BUY",time:Date.now()}]:[]);
   // Freeze trade timestamps/identities before the first observation; replays
@@ -287,8 +307,26 @@ export async function createFullAdvanceFixture({slotCount=50,slotCapital=22,fill
     const current={host:url.hostname,path:url.pathname,method,weight:endpointWeight(url,method),at:Date.now(),
       executorPath:requestContext.getStore()?.path??"WEB_PUBLIC",engineId:requestContext.getStore()?.engineId??null,invocationId:requestContext.getStore()?.invocationId??null};
     requests.push(current);
-    if(httpDelayMs)await delayWithSignal(httpDelayMs,init.signal);
-    if(url.hostname==="api.ipify.org")return Response.json({ip});
+    // Independent requests from every engine share the native IP's aligned
+    // exchange minute. Count at provider ingress before simulated network delay.
+    const providerTime=current.at+binanceClockOffsetMs,minute=Math.floor(providerTime/60_000);
+    let charged=chargedPrivateWeight.get(minute)??0;
+    const privateHost=url.hostname==="api.binance.com";
+    const throttled=privateHost&&simulateIpWeightLimit!==null&&charged+current.weight>simulateIpWeightLimit;
+    const headers={};
+    if(privateHost){
+      if(!throttled){charged+=current.weight;chargedPrivateWeight.set(minute,charged);}
+      headers["x-mbx-used-weight-1m"]=String(charged);
+    }
+    const reply=(body,init={})=>Response.json(body,{...init,headers:{...headers,...init.headers}});
+    const delayMs=typeof httpDelayMs==="function"?httpDelayMs(requests.length,current):httpDelayMs;
+    if(delayMs)await delayWithSignal(delayMs,init.signal);
+    if(throttled){
+      const after=Math.max(1,Math.ceil((60_000-providerTime%60_000)/1000));
+      current.status=429;current.providerWeightLimit=true;
+      return reply({code:-1003,msg:"offline IP quota"},{status:429,headers:{"retry-after":String(after)}});
+    }
+    if(url.hostname==="api.ipify.org")return reply({ip});
     if(url.pathname==="/api/v3/time"){
       const context=requestContext.getStore();
       if(context?.path==="/v1/admin/order-budget"&&context.probe<=budgetWindowFailures&&!budgetClockStarts.has(context.probe)){
@@ -298,46 +336,49 @@ export async function createFullAdvanceFixture({slotCount=50,slotCapital=22,fill
         // openOrders delay therefore remains inside the real8s HTTP timeout.
         if(left>7000)await delayWithSignal(left-6000,init.signal);
       }
-      return Response.json({serverTime:Date.now()+binanceClockOffsetMs});
+      return reply({serverTime:Date.now()+binanceClockOffsetMs});
     }
     if(clockReadFailures&&method==="GET"&&["/api/v3/account","/api/v3/openOrders"].includes(url.pathname)){
       const key=`${requestContext.getStore()?.requestKey}:${url.pathname}:${params.get("symbol")??""}`;
       const count=(clockReads.get(key)??0)+1;clockReads.set(key,count);
       // Every independent read's first request receives a real provider -1021;
       // the canonical adapter performs its one clock refresh and exact retry.
-      if(count%2===1){current.status=400;current.providerCode=-1021;return Response.json({code:-1021,msg:"offline clock drift"},{status:400});}
+      if(count%2===1){current.status=400;current.providerCode=-1021;return reply({code:-1021,msg:"offline clock drift"},{status:400});}
     }
-    if(url.pathname==="/api/v3/account")return Response.json({canTrade:true,balances:[{asset:"BRL",free:String(slotCount*slotCapital),locked:"0"},
+    if(url.pathname==="/api/v3/account")return reply({canTrade:true,balances:[{asset:"BRL",free:String(slotCount*slotCapital),locked:"0"},
       {asset:"SOL",free:"1000",locked:"0"},{asset:"BNB",free:".005",locked:"0"}]});
     if(url.pathname==="/sapi/v1/account/apiRestrictions"){
       if(current.executorPath!=="/v1/health")permissionReads++;
-      if(current.executorPath!=="/v1/health"&&permissionReads<=failPermissionSnapshots*2&&permissionReads%2===1){current.status=503;return Response.json({code:-1000,msg:"offline transient"},{status:503});}
-      return Response.json({ipRestrict:true,enableReading:true,enableSpotAndMarginTrading:true,enableWithdrawals:false,
+      if(current.executorPath!=="/v1/health"&&permissionReads<=failPermissionSnapshots*2&&permissionReads%2===1){current.status=503;return reply({code:-1000,msg:"offline transient"},{status:503});}
+      return reply({ipRestrict:true,enableReading:true,enableSpotAndMarginTrading:true,enableWithdrawals:false,
         enableInternalTransfer:false,permitsUniversalTransfer:false,enableMargin:false,enableFutures:false,enableVanillaOptions:false,enablePortfolioMarginTrading:false,enableFixApiTrade:false});
     }
     const symbols=JSON.parse(params.get("symbols")??"null")??[params.get("symbol")??"SOLBRL"];
-    if(url.pathname==="/api/v3/exchangeInfo")return Response.json({exchangeFilters:globalOrderLimit===null?[]:[{filterType:"EXCHANGE_MAX_NUM_ORDERS",maxNumOrders:globalOrderLimit}],symbols:symbols.map(symbol=>({symbol,status:"TRADING",
+    if(url.pathname==="/api/v3/exchangeInfo")return reply({exchangeFilters:globalOrderLimit===null?[]:[{filterType:"EXCHANGE_MAX_NUM_ORDERS",maxNumOrders:globalOrderLimit}],symbols:symbols.map(symbol=>({symbol,status:"TRADING",
       baseAsset:symbol.slice(0,symbol.endsWith("USDT")?-4:-3),quoteAsset:symbol.endsWith("USDT")?"USDT":"BRL",allowedSelfTradePreventionModes:["EXPIRE_TAKER"],
       filters:[{filterType:"LOT_SIZE",minQty:".001",maxQty:"100000",stepSize:".001"},
         {filterType:"PRICE_FILTER",minPrice:".1",maxPrice:"1000000",tickSize:".1"},{filterType:"NOTIONAL",minNotional:"10"},{filterType:"MAX_NUM_ORDERS",maxNumOrders:1000}]}))});
-    if(url.pathname==="/api/v3/ticker/price")return Response.json(params.has("symbols")?symbols.map(symbol=>({symbol,price:String(marketPrice)})):{symbol:params.get("symbol"),price:String(marketPrice)});
+    if(url.pathname==="/api/v3/ticker/price")return reply(params.has("symbols")?symbols.map(symbol=>({symbol,price:String(marketPrice)})):{symbol:params.get("symbol"),price:String(marketPrice)});
     if(url.pathname==="/api/v3/openOrders"){
       if(current.executorPath==="/v1/admin/order-budget"&&requestContext.getStore().probe<=budgetWindowFailures){
         // Let a real10s Binance counter boundary pass after all full reads.
         // No synthetic timestamp or SQL clock override is permitted.
         const delay=10000-((Date.now()+binanceClockOffsetMs)%10000)+10;await delayWithSignal(delay,init.signal);
       }
-      return Response.json([...f.exchange.values()].filter(row=>["NEW","PARTIALLY_FILLED"].includes(row.status)&&(!params.has("symbol")||row.symbol===params.get("symbol"))));
+      return reply([...f.exchange.values()].filter(row=>["NEW","PARTIALLY_FILLED"].includes(row.status)&&(!params.has("symbol")||row.symbol===params.get("symbol"))));
     }
-    if(url.pathname==="/api/v3/rateLimit/order")return Response.json([{rateLimitType:"ORDERS",interval:"SECOND",intervalNum:10,limit:10000,count:0},
+    if(url.pathname==="/api/v3/rateLimit/order")return reply([{rateLimitType:"ORDERS",interval:"SECOND",intervalNum:10,limit:10000,count:0},
       {rateLimitType:"ORDERS",interval:"DAY",intervalNum:1,limit:200000,count:0}]);
-    if(url.pathname==="/api/v3/myFilters")return Response.json({assetFilters:[],symbolFilters:[],exchangeFilters:[]});
+    if(url.pathname==="/api/v3/myFilters")return reply({assetFilters:[],symbolFilters:[],exchangeFilters:[]});
     let order=f.exchange.get(params.get("orderId"))??[...f.exchange.values()].find(row=>row.clientOrderId===params.get("origClientOrderId"));
-    if(url.pathname==="/api/v3/myTrades")return Response.json(order?tradeFor(order):[]);
+    if(url.pathname==="/api/v3/myTrades")return reply(order?tradeFor(order):[]);
     if(url.pathname==="/api/v3/order"){
       if(method==="GET"){
-        if(order&&failures.has(String(order.orderId))){failures.delete(String(order.orderId));current.status=503;return Response.json({code:-1000,msg:"offline503"},{status:503});}
-        return order?Response.json(order):Response.json({code:-2013,msg:"no offline order"},{status:400});
+        const injected=order&&orderReadFaults.get(String(order.orderId));
+        if(injected?.length){const status=injected.shift();current.status=status;
+          return reply({code:status===429?-1003:-1000,msg:"offline injected order read"},{status});}
+        if(order&&failures.has(String(order.orderId))){failures.delete(String(order.orderId));current.status=503;return reply({code:-1000,msg:"offline503"},{status:503});}
+        return order?reply(order):reply({code:-2013,msg:"no offline order"},{status:400});
       }
       if(method==="POST"){
         assert.ok(![...f.exchange.values()].some(row=>row.clientOrderId===params.get("newClientOrderId")),"duplicate financial POST");
@@ -346,9 +387,9 @@ export async function createFullAdvanceFixture({slotCount=50,slotCapital=22,fill
         const partial=filled&&newBuyFillMode==="partial"&&params.get("type")==="LIMIT",executed=partial?.022:quantity;
         order={symbol:params.get("symbol"),orderId:++nextOrderId,clientOrderId:params.get("newClientOrderId"),side,status:filled?partial?"PARTIALLY_FILLED":"FILLED":"NEW",
           origQty:String(quantity),executedQty:filled?String(executed):"0",cummulativeQuoteQty:filled?String(executed*price):"0",price:String(price)};
-        order.trades=tradeFor(order);f.exchange.set(String(order.orderId),order);return Response.json(order);
+        order.trades=tradeFor(order);f.exchange.set(String(order.orderId),order);return reply(order);
       }
-      if(method==="DELETE"){assert.ok(order);assert.equal(order.side,"BUY");order.status="CANCELED";return Response.json({...order,origClientOrderId:order.clientOrderId});}
+      if(method==="DELETE"){assert.ok(order);assert.equal(order.side,"BUY");order.status="CANCELED";return reply({...order,origClientOrderId:order.clientOrderId});}
     }
     assert.fail(`Unimplemented offline ${method} ${url.pathname}`);
   };
@@ -373,6 +414,15 @@ export async function createFullAdvanceFixture({slotCount=50,slotCapital=22,fill
   const startedAt=Date.now();
   const runEngines=new Map([[f.run.id,id(4)]]);let invocationSequence=0;
   return {...f,get service(){return service;},requests,executorRequests,metrics,logs,diagnostics,get server(){return server;},fetcher,registry,startedAt,
+    providerPrivateWeightByMinute:()=>Object.fromEntries(chargedPrivateWeight),
+    reloadWorker(){
+      load=moduleLoader(service,fetcher,env,diagnostics,{reuseFeeQuoteFor25});
+      server=load(join(root,"apps/web/lib/execution/robot-v1-live-server.ts"));
+    },
+    faultOrderReads(orderId,statuses){
+      assert.ok(f.exchange.has(String(orderId))&&statuses.length&&statuses.every(status=>status===429||status===503));
+      orderReadFaults.set(String(orderId),[...statuses]);
+    },
     waitForInterruption(){assert.ok(interruption,"Interruption must be configured");return interrupted;},
     async restartAfterInterruption(runId=f.run.id){
       assert.equal(interruption?.stopped,true,"Old worker must be fenced before takeover");
@@ -385,7 +435,7 @@ export async function createFullAdvanceFixture({slotCount=50,slotCapital=22,fill
       server=load(join(root,"apps/web/lib/execution/robot-v1-live-server.ts"));
     },
     async addSibling(index,{fillCount=0}={}){
-      assert.ok(Number.isSafeInteger(index)&&index>=1&&index<=2);
+      assert.ok(Number.isSafeInteger(index)&&index>=1&&index<=9);
       assert.ok(Number.isSafeInteger(fillCount)&&fillCount>=0&&fillCount<=25);
       const engineId=id(30+index),runId=id(700+index),config={slot_count:25,normal_spacing_rate:.02,post_ath_spacing_rate:.03,gain_rate:.03,monthly_target:3};
       runEngines.set(runId,engineId);
