@@ -13,7 +13,7 @@ const gains=f=>f.query("select count(*)::int n from coinops.robot_v1_monthly_slo
 const settled=f=>f.query("select count(*)::int n from coinops.robot_v1_live_fills").then(rows=>rows[0].n);
 const assertSibling=async f=>assert.equal(JSON.stringify(await f.query(`select * from coinops.robot_v1_live_slot_accounts where trading_engine_id='${id(5)}' order by slot_number`)),f.beforeSibling);
 const assertReadOnly=f=>assert.ok(f.requests.length>0&&f.requests.every(row=>row.method==="GET"),"observation/settlement cannot create or cancel orders");
-const credit=async(f,rows)=>f.api.creditClosedSlots(f.service,f.run,rows??await f.api.runRows(f.service,f.run),await f.state());
+const credit=async(f,rows)=>f.api.creditClosedSlots(f.service,f.run,rows??await f.api.runRows(f.service,f.run),async()=>(await f.state()).filters.quantityStep);
 
 test("50 exact slots of R$22: simultaneous TP fills settle/gain exactly once; engine and sibling stay isolated",async t=>{
   const f=await createHundredFillFixture(options);t.after(()=>f.db.close());
@@ -119,7 +119,7 @@ test("50 slots: realSQL checkpoint preserves17 then33 credits and never manufact
   assert.equal(await f.api.checkpointLargeEngineProgress(f.service,f.run,f.clockNow()-120001,"CREDIT_SLOTS"),true);
   assert.deepEqual((await f.query(`select reconciliation_checkpoint from coinops.robot_v1_live_runs where id='${id(6)}'`))[0].reconciliation_checkpoint,first.reconciliation_checkpoint);
   let completed=0;
-  assert.equal(await f.api.creditClosedSlots(f.service,f.run,rows,await f.state(),()=>++completed===17
+  assert.equal(await f.api.creditClosedSlots(f.service,f.run,rows,async()=>(await f.state()).filters.quantityStep,()=>++completed===17
     ? f.api.checkpointLargeEngineProgress(f.service,f.run,f.clockNow()-120001,"CREDIT_SLOTS") : false),true);
   assert.equal(completed,17);assert.equal(await gains(f),17);
   const second=(await f.query(`select reconciliation_checkpoint,last_reconciled_at from coinops.robot_v1_live_runs where id='${id(6)}'`))[0];

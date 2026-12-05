@@ -13,6 +13,7 @@ import * as ownership from "../../apps/web/lib/execution/operator-context.ts";
 import * as shortcut from "../../apps/web/lib/execution/live-reconciliation-shortcut.ts";
 import * as strategy from "../../apps/web/lib/execution/strategy-engine.ts";
 import { completeLedgerRead } from "../../apps/web/lib/execution/complete-ledger-read.ts";
+import { decodeCompactLedgerOrders } from "../../apps/web/lib/execution/compact-ledger-orders.ts";
 import * as webTransport from "../../apps/web/lib/execution/live-executor-transport.ts";
 import { withLiveObservationRetryBudget } from "../../apps/web/lib/execution/live-observation-retry-budget.ts";
 
@@ -89,6 +90,8 @@ async function fixture({ slotCount = 100, slotCapital = 11, normalSpacingRate = 
   await db.exec(read("supabase/tests/configurable_engine_slots_fixture.sql"));
   await db.exec(read("supabase/migrations/20261016161550_configurable_live_engine_slots.sql"));
   await db.exec(read("supabase/migrations/20261205141500_coinops_live_ledger_snapshot.sql"));
+  await db.exec(read("supabase/migrations/20261205162500_coinops_compact_ledger_snapshot.sql"));
+  await db.exec(read("supabase/migrations/20261205163200_coinops_compact_ledger_ranked_dictionary.sql"));
   await db.exec(`create unique index test_events_natural on coinops.robot_v1_live_events(run_id,event_key);
     create table coinops.robot_v1_live_fills(id uuid default gen_random_uuid(),order_id uuid,product_id uuid,tenant_id uuid,user_id uuid,
       operator_id uuid,exchange_account_id uuid,trading_engine_id uuid,symbol text,exchange_trade_id text,
@@ -257,9 +260,9 @@ async function fixture({ slotCount = 100, slotCapital = 11, normalSpacingRate = 
       maybeSingle:()=>execute(true),single:()=>execute(true),then:done=>execute(false).then(done)};
     return chain;
   }, rpc(name,input,options) {
-    if(name==="read_live_ledger_snapshot") {
+    if(name==="read_live_ledger_snapshot_compact") {
       assert.deepEqual(options,{get:true});
-      return {abortSignal:async()=>({data:(await query("select coinops.read_live_ledger_snapshot($1,$2,$3) as ledger",
+      return {abortSignal:async()=>({data:(await query("select coinops.read_live_ledger_snapshot_compact($1,$2,$3) as ledger",
         [input.p_run_id,input.p_tenant_id,input.p_engine_id]))[0].ledger,error:null})};
     }
     return writeFixtureRpc(name,input);
@@ -287,6 +290,7 @@ async function fixture({ slotCount = 100, slotCapital = 11, normalSpacingRate = 
   });
   const budget = compile("apps/web/lib/execution/account-order-budget-server.ts",{});
   const deps = {"node:crypto":{createHash,randomUUID},"./engine-slot-topology":topology,"./live-ledger-read":ledgerRead,
+    "./compact-ledger-orders": { decodeCompactLedgerOrders },
     "./live-read-error":readErrors,"./complete-ledger-read":{completeLedgerRead},"./robot-v1-live-cycle":cycle,
     "./operator-context":ownership,"./strategy-engine":strategy,"./live-reconciliation-shortcut":shortcut,
     "../supabase/env":{getCoinOpsServiceTenantId:()=>id(91),getSupabaseDataSchema:()=>"coinops"},

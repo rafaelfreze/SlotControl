@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from "node:crypto";
 import { LiveReadUnavailable, liveFailureEvidence } from "./live-read-error";
 import { boundedLedgerRead, observeLedgerRows, observeLedgerRecord, assertPhysicalLedger } from "./live-ledger-read";
+import { decodeCompactLedgerOrders } from "./compact-ledger-orders";
 
 import { planAthLadder } from "./ath-ladder";
 import { loadAthProfile, refreshAthProfile, type AthProfileRow } from "./ath-profile-server";
@@ -205,19 +206,21 @@ async function runRows(service: Service, run: Run) {
   const engine = run.engine;
   if (!engine) throw new Error("COINOPS_LIVE_ENGINE_UNRESOLVED");
   return boundedLedgerRead(async (deadline, attempt) => {
-    const snapshot = await observeLedgerRecord<{ slots: Slot[]; accounts: Account[]; orders: Order[] }>("run_snapshot",
-      service.rpc("read_live_ledger_snapshot", { p_run_id: run.id, p_tenant_id: run.tenant_id,
+    const snapshot = await observeLedgerRecord<{ slots: Slot[]; accounts: Account[]; orders: unknown;
+      transport_version: unknown; order_configs: unknown }>("run_snapshot",
+      service.rpc("read_live_ledger_snapshot_compact", { p_run_id: run.id, p_tenant_id: run.tenant_id,
         p_engine_id: run.trading_engine_id }, { get: true }).abortSignal(deadline),
       deadline, attempt, "COINOPS_LIVE_LEDGER_INCOMPLETE");
     const { slots, accounts } = snapshot;
     if (!Array.isArray(slots) || !Array.isArray(accounts) || !Array.isArray(snapshot.orders))
       throw new Error("COINOPS_LIVE_LEDGER_INCOMPLETE");
+    const firstOrders = decodeCompactLedgerOrders<Order>(snapshot);
     const slotCount = configuredEngineSlotCount(engine);
     assertPhysicalLedger(slots, slotCount); assertPhysicalLedger(accounts, slotCount);
     // A full first page still requires an authoritative continuation. No
     // snapshot is reused at a later trading stage or after a transient error.
     const orders = await completeLedgerRead<Order>(async (start, end) => ({ error: null,
-      data: start === 0 ? snapshot.orders : await observeLedgerRows<Order>("orders",
+      data: start === 0 ? firstOrders : await observeLedgerRows<Order>("orders",
         service.from("robot_v1_live_orders").select("*")
           .eq("run_id", run.id).eq("tenant_id", run.tenant_id).eq("trading_engine_id", run.trading_engine_id)
           .order("created_at").order("id").range(start, end).abortSignal(deadline), deadline, attempt) }),
