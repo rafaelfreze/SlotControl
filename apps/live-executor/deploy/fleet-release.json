@@ -1,9 +1,9 @@
 {
   "contract_version": 1,
-  "target_sha": "a79cfc076708ab8d6e79114ed0381a6af0cd8a74",
+  "target_sha": "29b0c6af22886b0f492d098183d795395b48a8f3",
   "node_version": "v24.21.0",
   "runtime_entry": "apps/live-executor/src/server.mjs",
-  "runtime_sha256": "d47f5672bd68c47f9a083056a8278453b24d551d9d4839944fd9bf422547cee5",
+  "runtime_sha256": "6b9f9ddaca0abca522304f91dc19fab62e174c22b48af19e6e5866086aee0f5d",
   "max_evidence_age_ms": 120000,
   "max_health_age_ms": 45000
 }
