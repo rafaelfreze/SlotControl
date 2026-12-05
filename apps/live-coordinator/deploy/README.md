@@ -20,6 +20,9 @@ os arquivos públicos listados, nunca um checkout, `.env`, `node_modules`, cofre
 journal ou sessão. Faz `npm ci --ignore-scripts --omit=dev --no-audit --no-fund`
 com ambiente vazio, registry público e lock congelado. Não executa lifecycle
 scripts nem herda configurações/tokens npm do operador.
+Os arquivos de configuração npm user/global são vazios e distintos: npm 11
+recusa carregar `/dev/null` com os dois papéis. Reutilizar o npm 11.19.0 da
+instalação Node existente; seu alias CLI não altera o executor.
 
 ## Preparar, instalar e promover são etapas distintas
 

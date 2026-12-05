@@ -207,7 +207,9 @@ async function install(options, release) {
   // No application or provider environment reaches npm. Public lock/integrity
   // only; lifecycle scripts/audit/funding are disabled, no Next dependency.
   const cache="/var/cache/coinops-coordinator-npm"; await safeDirectory(cache,0o700);
-  run("/usr/bin/env",["-i",`PATH=${cleanEnv().PATH}`,`HOME=${cache}`,"NPM_CONFIG_USERCONFIG=/dev/null","NPM_CONFIG_GLOBALCONFIG=/dev/null",
+  const globalNpmConfig=join(DEPLOYMENT.support,"empty-global.npmrc");
+  await publicFile(globalNpmConfig,Buffer.alloc(0));
+  run("/usr/bin/env",["-i",`PATH=${cleanEnv().PATH}`,`HOME=${cache}`,"NPM_CONFIG_USERCONFIG=/dev/null",`NPM_CONFIG_GLOBALCONFIG=${globalNpmConfig}`,
     `NPM_CONFIG_CACHE=${cache}`,"NPM_CONFIG_REGISTRY=https://registry.npmjs.org/", "/usr/local/bin/npm",
     "ci","--ignore-scripts","--omit=dev","--no-audit","--no-fund"],{cwd:release});
   await preflight(release,options.revision,hash);
