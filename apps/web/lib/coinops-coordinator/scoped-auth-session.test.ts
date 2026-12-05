@@ -11,7 +11,7 @@ const token = (exp: number, patch: Record<string, unknown> = {}) => ["eyJhbGciOi
   iss: "https://otdfpmsegjxpqrzisfmi.supabase.co/auth/v1", iat: exp - 3600, exp,
   app_metadata: { coinops_machine: { kind: "COORDINATOR", tenant_id: tenant, shard_id: "executor-02", environment: "REAL", protocol: 1 } },
   ...patch })).toString("base64url"), "ZmFrZS1zaWduYXR1cmU"].join(".");
-const pair = (exp: number, refresh = "offline-refresh-token-parent") => ({ access_token: token(exp), refresh_token: refresh });
+const pair = (exp: number, refresh = "a1b2c3d4e5f6") => ({ access_token: token(exp), refresh_token: refresh });
 async function fixture(work: (file: string) => Promise<void>) {
   const parent = resolve("test-results/coinops-v7-session"); await mkdir(parent, { recursive: true });
   const folder = await mkdtemp(join(parent, "session-"));
@@ -24,6 +24,19 @@ test("restricted machine sessions reject a service key, another role, tenant, pr
   for (const patch of [{ role: "service_role" }, { role: "authenticated" }, { sub: tenant }, { iss: "https://foreign.invalid/auth/v1" },
     { app_metadata: { coinops_machine: { tenant_id: tenant, shard_id: "executor-01" } } }])
     assert.throws(() => validateMachineSession({ ...good, access_token: token(4_000_000_000, patch) }, identity), /SESSION_INVALID/);
+});
+
+test("native Auth twelve-character refresh tokens pass for writer and fence, while eleven characters fail closed", () => {
+  for (const role of ["coinops_coordinator_writer", "coinops_executor_fence"] as const) {
+    const settings = { ...identity, role };
+    const access = token(Math.floor(Date.now() / 1000) + 3600, { role,
+      app_metadata: { coinops_machine: { kind: role === "coinops_coordinator_writer" ? "COORDINATOR" : "EXECUTOR_FENCE",
+        tenant_id: tenant, shard_id: "executor-02", environment: "REAL", protocol: 1 } } });
+    const session = { access_token: access, refresh_token: "a1b2c3d4e5f6" };
+    assert.equal(session.refresh_token.length, 12);
+    assert.deepEqual(validateMachineSession(session, settings).session, session);
+    assert.throws(() => validateMachineSession({ ...session, refresh_token: session.refresh_token.slice(0, 11) }, settings), /SESSION_INVALID/);
+  }
 });
 
 test("refresh is single-flight; replacement is persisted before the new token is returned, and survives restart", async () => fixture(async file => {

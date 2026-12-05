@@ -13,7 +13,7 @@ const id=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
 const testBase=resolve(process.env.COINOPS_RECEIVER_TEST_ROOT??fileURLToPath(new URL('../testing/',import.meta.url)));
 const pair=generateKeyPairSync('rsa',{modulusLength:2048});
 const initial={authUid:id(90),tenantId:id(1),requestId:id(100),shardId:'executor-02',kind:'COORDINATOR',email:'fixture-machine@example.invalid'};
-function session(plan,refresh='fixture-initial-refresh',patch={}){
+function session(plan,refresh='a1b2c3d4e5f6',patch={}){
  const claims={sub:plan.authUid,session_id:id(110),role:plan.role,aud:'authenticated',iat:Math.floor(Date.now()/1000),
   exp:Math.floor(Date.now()/1000)+3600,iss:'https://otdfpmsegjxpqrzisfmi.supabase.co/auth/v1',
   app_metadata:{coinops_machine:{kind:plan.kind,tenant_id:plan.tenantId,shard_id:plan.shardId,environment:'REAL',protocol:1}},...patch};
@@ -68,14 +68,14 @@ test('recipient preparation returns only public material and an exact retry keep
  }finally{await f.close();}
 });
 
-test('install is atomic, removes ephemeral private key and preserves a refreshed session on replay',async()=>{
+test('twelve-character native refresh installs atomically for writer/fence and preserves a refreshed session on replay',async()=>{
  for(const kind of ['COORDINATOR','EXECUTOR_FENCE']){
   const f=await fixture({kind});try{
    const r=await installCoordinatorSession(f.sealed,f.expected,f.deps);
    assert.equal(r.backend_verified,false);assert.equal(r.orders_submitted,0);assert.equal(r.session_replaced,false);
    const saved=JSON.parse(await readFile(f.paths.session,'utf8'));
    assert.deepEqual(Object.keys(saved).sort(),['access_token','refresh_token']);
-   assert.equal(saved.refresh_token,'fixture-initial-refresh');
+   assert.equal(saved.refresh_token,'a1b2c3d4e5f6');assert.equal(saved.refresh_token.length,12);
    await assert.rejects(lstat(f.paths.key),{code:'ENOENT'});
    const markerBefore=await readFile(f.paths.marker,'utf8');assert.equal(JSON.parse(markerBefore).state,'COMMITTED');
    const next=session(f.plan,'fixture-refreshed-token');await writeFile(f.paths.session,JSON.stringify(next));
@@ -96,7 +96,7 @@ test('wrong binding, recipient, GCM, scope and privileged payload fail without i
   await assert.rejects(installCoordinatorSession({...f.sealed,tag:Buffer.alloc(16).toString('base64')},f.expected,f.deps),/DECRYPT/);
   for(const payload of [session(f.plan,'fixture-refresh-bad',{role:'service_role'}),
    session(f.plan,'fixture-refresh-bad',{sub:id(91)}),{...session(f.plan),service_role_key:'fixture-forbidden'},
-   {...session(f.plan),refresh_token:'sb_secret_fixture-forbidden'}])
+   {...session(f.plan),refresh_token:'sb_secret_fixture-forbidden'},session(f.plan,'a1b2c3d4e5f')])
    await assert.rejects(installCoordinatorSession(rawSeal(f,payload),f.expected,f.deps),/DECRYPT_OR_SESSION/);
   await assert.rejects(lstat(f.paths.session),{code:'ENOENT'});await assert.rejects(lstat(f.paths.marker),{code:'ENOENT'});
   assert.ok(await lstat(f.paths.key));
@@ -139,7 +139,7 @@ test('pending receipts recover both crash boundaries without replacing a current
    await installCoordinatorSession(f.sealed,f.expected,f.deps);
    assert.equal(JSON.parse(await readFile(f.paths.marker,'utf8')).state,'COMMITTED');
    const current=JSON.parse(await readFile(f.paths.session,'utf8'));
-   assert.equal(current.refresh_token,phase==='AFTER_SESSION'?'fixture-refreshed-after-crash':'fixture-initial-refresh');
+   assert.equal(current.refresh_token,phase==='AFTER_SESSION'?'fixture-refreshed-after-crash':'a1b2c3d4e5f6');
   }finally{await f.close();}
  }
 });

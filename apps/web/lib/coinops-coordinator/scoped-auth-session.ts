@@ -16,7 +16,7 @@ const failure = () => Error("COINOPS_COORDINATOR_SESSION_INVALID");
 export function validateMachineSession(value: unknown, settings: Pick<Settings, "role" | "tenantId" | "shardId" | "principalId">) {
   const session = value as MachineSession;
   if (!session || typeof session.access_token !== "string" || session.access_token.length > 20_000
-    || typeof session.refresh_token !== "string" || session.refresh_token.length < 16 || session.refresh_token.length > 4096)
+    || typeof session.refresh_token !== "string" || session.refresh_token.length < 12 || session.refresh_token.length > 4096)
     throw failure();
   let claims: Record<string, any>;
   try {
