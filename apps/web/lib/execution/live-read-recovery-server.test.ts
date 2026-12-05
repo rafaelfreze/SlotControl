@@ -174,9 +174,11 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
   athRecovery?: boolean; athDenied?: boolean; athChanges?: Record<string, unknown>;
   tickerDeniedAt?: number; tickerSymbol?: string;
   athLateChanges?: Record<string, unknown>; monthlyAuditRecovery?: boolean; monthlyEventMissing?: boolean;
-  monthlyEventDenied?: boolean; monthlyEventChanges?: Record<string, unknown>; monthlyEventLateChanges?: Record<string, unknown> } = {}) {
+  monthlyEventDenied?: boolean; monthlyEventChanges?: Record<string, unknown>; monthlyEventLateChanges?: Record<string, unknown>;
+  watchdogAuditFailed?: boolean } = {}) {
   const calls: string[] = [];
   const writes: Array<{ table: string; data: Record<string, unknown>; filters: Record<string, unknown> }> = [];
+  const recoveryAudits: unknown[] = [];
   const scope = { product_id: "product", tenant_id: "tenant", user_id: "user", operator_id: "operator",
     exchange_account_id: "account-a", trading_engine_id: "engine-a", symbol: "SOLBRL", quote_asset: "BRL" };
   const eventScope = Object.fromEntries(["product_id", "tenant_id", "user_id", "operator_id", "exchange_account_id",
@@ -500,6 +502,12 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
   } };
   let tickerReads = 0;
   const dependencies: Record<string, unknown> = {
+    "../coinops-watchdog/watchdog-recovery-audit": { recordVerifiedReadRecovery: async (_service: unknown, identity: unknown) => {
+      assert.ok(writes.some(write => write.data.event_type === "LIVE_RESUMED"));
+      assert.ok(!writes.some(write => write.table === "robot_v1_live_runs" && write.data.lease_owner === null));
+      recoveryAudits.push(identity);
+      return options.watchdogAuditFailed ? "AUDIT_FAILED" : "RECORDED";
+    } },
     "./live-ledger-dictionary-scope": { decodeCompactLedgerOrdersV4, knownLiveLedgerDictionarySha256, withLiveLedgerDictionaryScope },
     "./live-order-snapshot-race": { isConfirmedFilledSnapshotRace },
     "./ath-ticker-read": { athTickerReadPath, readAthTickerPrice: async () => {
@@ -599,16 +607,21 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
     { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   const exports: Record<string, unknown> = {};
   new Function("require", "exports", compiled)((name: string) => dependencies[name] ?? {}, exports);
-  const resume = exports.resumeLiveRun as (...args: string[]) => Promise<{ status: string }>;
+  const resume = exports.resumeLiveRun as (...args: string[]) => Promise<{ status: string; recovery_audit?: string }>;
   return { run: (source = "VERIFIED_READ_RECOVERY") => resume("run-a", "user", "SOL", source), calls, writes,
-    orders, slots };
+    orders, slots, recoveryAudits };
 }
 
 test("TP filter recovery opens only after fresh complete protection and twice-settled dispatches; never sends orders",async()=>{
   const code="COINOPS_LIVE_TP_FILTER_UNPROTECTABLE";
   const incident={...known,code,details:{root_code:code,stage:"PROTECT_TP"}};
   const safe=fixture({alerts:[[incident]],operatorRecovery:true});
-  assert.equal((await safe.run("VERIFIED_TP_FILTER_RECOVERY")).status,"RESUMED");
+  const success = await safe.run("VERIFIED_TP_FILTER_RECOVERY");
+  assert.equal(success.status,"RESUMED");
+  assert.equal(success.recovery_audit, "RECORDED");
+  assert.deepEqual(safe.recoveryAudits, [{ shardId: "executor-02", accountId: "account-a", engineId: "engine-a", runId: "run-a",
+    alertCode: code, alertSeenAt: incident.last_seen_at, action: "VERIFIED_TP_FILTER_RECOVERY" }]);
+  assert.ok(safe.writes.some(write => write.table === "robot_v1_live_runs" && write.data.lease_owner === null));
   assert.equal(safe.calls.filter(c=>c==="operator-intent-read").length,2);
   for(const option of [{missingTp:true},{operatorPendingDispatch:true},{operatorLateUnsettledDecision:true},
     {operatorOrderStatus:"PREPARED"},{healthy:false},{configPending:true}]) {
@@ -619,6 +632,12 @@ test("TP filter recovery opens only after fresh complete protection and twice-se
   const raced=fixture({alerts:[[incident]],operatorRecovery:true,casLost:true});
   await assert.rejects(raced.run("VERIFIED_TP_FILTER_RECOVERY"),/INCIDENT_CHANGED/);
   assert.equal(raced.writes.some(w=>w.table==="robot_v1_live_events"&&w.data.event_type==="LIVE_RESUMED"),false);
+  assert.deepEqual(raced.recoveryAudits, []);
+  const auditFailure = fixture({ alerts: [[incident]], operatorRecovery: true, watchdogAuditFailed: true });
+  const resumed = await auditFailure.run("VERIFIED_TP_FILTER_RECOVERY");
+  assert.equal(resumed.status, "RESUMED");
+  assert.equal(resumed.recovery_audit, "AUDIT_FAILED");
+  assert.ok(auditFailure.writes.some(write => write.table === "robot_v1_live_runs" && write.data.lease_owner === null));
   const wrong=fixture({alerts:[[known]],operatorRecovery:true});
   await assert.rejects(wrong.run("VERIFIED_TP_FILTER_RECOVERY"),/PROTECTION_RECOVERY_UNPROVEN/);
   const grid=fixture({alerts:[[{...incident,code:"COINOPS_STRATEGY_PRICE_INVARIANT_FAILED",

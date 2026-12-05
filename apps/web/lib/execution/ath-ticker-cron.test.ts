@@ -9,8 +9,8 @@ const alert = { code: "COINOPS_LIVE_EXECUTOR_READ_STALE", details: {
   read_path: "market/ath_ticker/BTCUSDT", read_attempts: 2, http_status: null } };
 
 function fixture(options: { mode?: string; reconciled?: string; details?: Record<string, unknown>;
-  code?: string; paused?: boolean; resumeDenied?: boolean } = {}) {
-  const resumed: unknown[][] = [], audits: Record<string, unknown>[] = [], advances: string[] = [];
+  code?: string; paused?: boolean; resumeDenied?: boolean; auditFailed?: boolean } = {}) {
+  const resumed: unknown[][] = [], advances: string[] = [];
   const runs = ["a", "b"].map(id => ({ id: `run-${id}`, user_id: "user", operator_id: "operator",
     exchange_account_id: `account-${id}`, trading_engine_id: `engine-${id}`, asset: "BTC",
     symbol: "BTCUSDT", quote_asset: "USDT", status: options.paused && id === "a" ? "PAUSED" : "ACTIVE" }));
@@ -37,7 +37,7 @@ function fixture(options: { mode?: string; reconciled?: string; details?: Record
       resumeLiveRun: async (...args: unknown[]) => { resumed.push(args);
         if (options.resumeDenied) throw Error("COINOPS_LIVE_TP_UNPROTECTED");
         return { status: "RESUMED", recovered_alert_code: options.code ?? alert.code,
-          recovered_alert_last_seen_at: "2026-11-13T17:40:29Z" };
+          recovered_alert_last_seen_at: "2026-11-13T17:40:29Z", recovery_audit: options.auditFailed ? "AUDIT_FAILED" : "RECORDED" };
       },
     },
     "./sharded-engine-map": { shardedEngineMap: async (items: unknown[], _key: unknown, _n: number,
@@ -45,8 +45,7 @@ function fixture(options: { mode?: string; reconciled?: string; details?: Record
     "./live-read-recovery": { mayRecoverReadOutage },
     "../supabase/env": { getCoinOpsServiceTenantId: () => "tenant", getSupabaseDataSchema: () => "coinops" },
     "../supabase/service-role": { createServiceRoleClient: () => service },
-    "../coinops-watchdog/watchdog-recovery-audit": { recordVerifiedReadRecovery: async (_service: unknown,
-      scope: Record<string, unknown>) => { audits.push(scope); return "RECORDED"; } },
+    "../coinops-watchdog/watchdog-recovery-audit": { recordVerifiedReadRecovery: () => assert.fail("cron has no authority lease here") },
     "./live-cron-log-policy": { liveCronLog: () => null },
   };
   const compiled = ts.transpileModule(readFileSync(new URL("./live-cron-server.ts", import.meta.url), "utf8"),
@@ -54,18 +53,20 @@ function fixture(options: { mode?: string; reconciled?: string; details?: Record
   const exports: Record<string, unknown> = {};
   new Function("require", "exports", "process", compiled)((name: string) => deps[name] ?? {}, exports,
     { env: { CRON_SECRET: "isolated-fixture", COINOPS_LIVE_CRON_ENABLED: "true" } });
-  const handle = exports.handleLiveCron as (...args: unknown[]) => Promise<{ reports: Array<Record<string, unknown>> }>;
-  return { run: () => handle({ headers: { get: () => "Bearer isolated-fixture" } }, options.mode ?? "EXECUTION"),
-    resumed, audits, advances };
+  const handle = exports.handleLiveCron as (...args: unknown[]) => Promise<Response>;
+  const run = async () => {
+    const response = await handle({ headers: { get: () => "Bearer isolated-fixture" } }, options.mode ?? "EXECUTION");
+    return await response.json() as { reports: Array<Record<string, unknown>> };
+  };
+  return { run, resumed, advances };
 }
 
 test("normal server cron automatically resumes the typed outage and records exact Watchdog identity; sibling stays independent", async () => {
   const f = fixture(), result = await f.run();
   assert.deepEqual(f.advances.sort(), ["run-a", "run-b"]);
   assert.deepEqual(f.resumed, [["run-a", "user", "BTC", "VERIFIED_READ_RECOVERY"]]);
-  assert.deepEqual(f.audits, [{ shardId: "executor-02", accountId: "account-a", engineId: "engine-a", runId: "run-a",
-    alertCode: alert.code, alertSeenAt: "2026-11-13T17:40:29Z", action: "VERIFIED_READ_RECOVERY" }]);
   assert.equal(result.reports.find(r => r.run_id === "run-a")?.status, "RECOVERED");
+  assert.equal(result.reports.find(r => r.run_id === "run-a")?.recovery_audit, "RECORDED");
   assert.equal(result.reports.find(r => r.run_id === "run-b")?.status, "OK");
 });
 
@@ -79,11 +80,11 @@ test("rate-limited observation and exact legacy pre-dispatch outage recover thro
     assert.equal(result.reports.find(r => r.run_id === "run-a")?.status, "RECOVERED");
     assert.equal(result.reports.find(r => r.run_id === "run-b")?.status, "OK");
     assert.equal(f.resumed[0][3], "VERIFIED_READ_RECOVERY");
-    assert.equal(f.audits[0].alertCode, code); assert.equal(f.audits[0].engineId, "engine-a");
+    assert.equal(result.reports.find(r => r.run_id === "run-a")?.recovery_audit, "RECORDED");
     for (const denied of [{ reconciled: "RETRY" }, { paused: true }, { mode: "MONITOR" },
       { details: { ...details, read_path: "/v1/create-order" } }]) {
       const blocked = fixture({ code, details, ...denied }); await blocked.run();
-      assert.equal(blocked.resumed.length, 0); assert.equal(blocked.audits.length, 0);
+      assert.equal(blocked.resumed.length, 0);
     }
   }
 });
@@ -92,10 +93,15 @@ test("cron never resumes on partial reconciliation, intentional pause, monitor, 
   for (const options of [{ reconciled: "RETRY" }, { paused: true }, { mode: "MONITOR" },
     { details: { ...alert.details, http_status: 403 } },
     { code: "COINOPS_LIVE_ATH_TRANSITION_FAILED", details: { stage: "ATH_TRANSITION", root_code: "UNCLASSIFIED_FAILURE" } }]) {
-    const f = fixture(options); await f.run(); assert.equal(f.resumed.length, 0); assert.equal(f.audits.length, 0);
+    const f = fixture(options); await f.run(); assert.equal(f.resumed.length, 0);
   }
   const denied = fixture({ resumeDenied: true }), result = await denied.run();
-  assert.equal(denied.audits.length, 0);
   assert.equal(result.reports.find(r => r.run_id === "run-a")?.status, "FAILED");
   assert.equal(result.reports.find(r => r.run_id === "run-b")?.status, "OK");
+});
+
+test("best-effort recovery evidence cannot turn a successful resume into financial failure", async () => {
+  const result = await fixture({ auditFailed: true }).run();
+  assert.equal(result.reports.find(r => r.run_id === "run-a")?.status, "RECOVERED");
+  assert.equal(result.reports.find(r => r.run_id === "run-a")?.recovery_audit, "AUDIT_FAILED");
 });

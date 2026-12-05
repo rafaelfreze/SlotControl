@@ -69,6 +69,7 @@ import { liveBnbFeeBalanceCheck, liveBnbFeeReserveObservation } from "./live-bnb
 import { readLiveBnbFeeAlerts } from "./live-bnb-fee-alert-read";
 import { configuredEngineSlotCount, hasCompletePhysicalSlotSet } from "./engine-slot-topology";
 import { withLiveObservationRetryBudget } from "./live-observation-retry-budget";
+import { recordVerifiedReadRecovery } from "../coinops-watchdog/watchdog-recovery-audit";
 import { withCoordinatorInvocation } from "../coinops-coordinator/context";
 import { claimCoordinatedRun, renewCoordinatedRun, releaseCoordinatedRun } from "../coinops-coordinator/authority-server";
 import { coordinatorAuthority } from "../coinops-coordinator/context";
@@ -3474,9 +3475,20 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
         recovered_alert_code: recoveryIncident?.code ?? null,
         ...(tradeSnapshotRecovery ? { recovery_proof: "ORDER_TRADE_SNAPSHOT_SETTLED_TWICE",
           recovered_root_code: recoveryIncident?.details?.root_code ?? null } : {}) });
+    const shardId = run.engine?.executor_shard_id;
+    // The restricted Node client can update the incident only while this
+    // invocation still owns the current run lease. Evidence is best-effort
+    // after the financial recovery and its immutable event have succeeded.
+    const recoveryAudit = source === "OPERATOR_CONTROL" ? undefined
+      : recoveryIncident?.code && recoveryIncident.last_seen_at && shardId
+        ? await recordVerifiedReadRecovery(service, { shardId, accountId: run.exchange_account_id,
+          engineId: run.trading_engine_id, runId: run.id, alertCode: recoveryIncident.code,
+          alertSeenAt: recoveryIncident.last_seen_at, action: source })
+        : "AUDIT_FAILED";
     return { status: "RESUMED", asset, cycle_id: run.id,
       recovered_alert_code: recoveryIncident?.code ?? null,
-      recovered_alert_last_seen_at: recoveryIncident?.last_seen_at ?? null };
+      recovered_alert_last_seen_at: recoveryIncident?.last_seen_at ?? null,
+      recovery_audit: recoveryAudit };
   } catch (error) {
     errorCode = error instanceof Error && /^COINOPS_[A-Z0-9_]+$/.test(error.message)
       ? error.message : "COINOPS_LIVE_RESUME_FAILED";

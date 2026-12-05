@@ -3,7 +3,6 @@ import { shardedEngineMap } from "./sharded-engine-map";
 import { mayRecoverReadOutage } from "./live-read-recovery";
 import { getCoinOpsServiceTenantId, getSupabaseDataSchema } from "../supabase/env";
 import { createServiceRoleClient } from "../supabase/service-role";
-import { recordVerifiedReadRecovery } from "../coinops-watchdog/watchdog-recovery-audit";
 import { liveCronLog } from "./live-cron-log-policy";
 import { coordinatorActor, withCoordinatorActor } from "../coinops-coordinator/context";
 import { createScopedCoordinatorClient } from "../coinops-coordinator/scoped-client";
@@ -102,14 +101,8 @@ async function executeLivePartition(mode: "EXECUTION" | "MONITOR",
           if (protectionRecovery || mayRecoverReadOutage(run.status, reconciled.status, alert.data?.code ?? null, alert.data?.details)) {
             const resumed = await resumeLiveRun(run.id, run.user_id, run.asset,
               protectionRecovery || "VERIFIED_READ_RECOVERY");
-            const recoveryAudit = resumed.recovered_alert_code && resumed.recovered_alert_last_seen_at
-              ? await recordVerifiedReadRecovery(service, { shardId: run.executor_shard_id,
-                accountId: run.exchange_account_id, engineId: run.trading_engine_id, runId: run.id,
-                alertCode: resumed.recovered_alert_code, alertSeenAt: resumed.recovered_alert_last_seen_at,
-                action: protectionRecovery || "VERIFIED_READ_RECOVERY" })
-              : "AUDIT_FAILED";
             return { ...run, run_id: run.id, ...reconciled,
-              status: "RECOVERED", recovery: resumed.status, recovery_audit: recoveryAudit };
+              status: "RECOVERED", recovery: resumed.status, recovery_audit: resumed.recovery_audit ?? "AUDIT_FAILED" };
           }
         }
         return { ...run, run_id: run.id, ...reconciled };
