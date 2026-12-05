@@ -18,15 +18,21 @@ O GET não cria/resolve episódio nem avança timer. Tenant, credenciais, evento
 
 `read_operational_job_health(tenant)` lê no máximo a conclusão mais recente de cada um dos cinco jobs. Apenas quando há uma falha raiz ou duração alta consulta até quatro registros adicionais do mesmo job, por índice composto. O relógio é do banco. Empates de conclusão são resolvidos pelo UUID da invocação. Não há varredura do ledger financeiro.
 
-| Job | Intervalo vigente | Limite da rota | Prazo sem conclusão |
+| Job | Intervalo vigente | Teto de execução | Prazo sem conclusão |
 |---|---:|---:|---:|
-| live-execution | 60s | 300s | 420s |
-| coinops-watchdog | 60s | 60s | 180s |
+| live-execution no Node | 60s por shard | 240s por padrão | 150s por partição |
+| live-execution no fallback Vercel | 60s via Watchdog | 300s | 420s |
+| coinops-watchdog | 60s | 300s para comportar fallback | 180s |
 | coinops-capacity | 60s | 60s | 180s |
 | coinops-push | 60s | 60s | 180s |
 | live-monitor | 6h | 60s | 21.720s |
 
-Prazo = intervalo + limite da rota + 60 segundos de margem do scheduler. Se mudar o cron ou `maxDuration`, atualizar a tabela de política do RPC e testes na mesma entrega.
+O modo primário V7 usa a conclusão de cada partição Node como evidência de
+`live-execution`. Em rollback, o Watchdog registra também a execução efetiva
+dos motores atribuídos à Vercel. A política técnica do próprio Watchdog mantém
+180 segundos de frescor e a referência de 60 segundos por execução. O teto
+Vercel de 300 segundos permite terminar um fallback mais longo e mantém visível
+qualquer atraso em relação ao prazo de supervisão.
 
 Estados internos:
 
@@ -34,7 +40,7 @@ Estados internos:
 - WARMING_UP: o job ainda não tem registro, mas está dentro do primeiro prazo desde a âncora persistida.
 - MISSING: não há conclusão dentro do prazo. Detecta, entre outros, boot/import com falha antes do handler e término sem registro após hard timeout.
 - ROOT_FAILURE: pelo menos três falhas raiz consecutivas abrangendo 120 segundos ou mais. A leitura limitada usa até quatro registros para absorver jitter; registro de motor individual (`engine_count` conhecido) quebra a classificação de falha raiz.
-- SLOW: três conclusões consecutivas com duração de pelo menos 90% do limite real da rota: 270s no LIVE e 54s nos demais. É perda de margem até o timeout, não medição de CPU e não autorização para pausar trading.
+- SLOW: três conclusões consecutivas com duração de pelo menos 90% do orçamento técnico. São 270s em `live-execution` Vercel, 90% do timeout registrado para cada partição Node e 54s nos demais jobs, incluindo o Watchdog. O estado indica atraso técnico e preserva os gates financeiros.
 - UNKNOWN: âncora/evidência inválida ou indisponível. Nunca se torna sucesso por conveniência.
 
 O objetivo é continuidade do serviço, sem repetir a classificação financeira. `PARTIAL_FAILURE` de motores já abrangidos pelos alertas oficiais não vira outro alerta de coordenador apenas por produzir HTTP 503.

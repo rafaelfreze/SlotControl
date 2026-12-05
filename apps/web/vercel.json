@@ -43,7 +43,7 @@
     },
     "app/api/cron/coinops-watchdog/route.ts": {
       "regions": ["gru1"],
-      "maxDuration": 60
+      "maxDuration": 300
     },
     "app/api/cron/coinops-finops/route.ts": {
       "regions": ["gru1"],
@@ -62,10 +62,6 @@
     }
   },
   "crons": [
-    {
-      "path": "/api/cron/live-execution",
-      "schedule": "* * * * *"
-    },
     {
       "path": "/api/cron/live-monitor",
       "schedule": "0 */6 * * *"

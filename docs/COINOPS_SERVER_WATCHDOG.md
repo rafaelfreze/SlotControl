@@ -9,10 +9,12 @@ Observação transitória de permissões Spot, evidência sanitizada e recupera�
 restrita dos wrappers legados: `COINOPS_PERMISSION_READ_RECOVERY_20261011.md`.
 Permissão negada real e mutação ambígua continuam fail-closed no engine afetado.
 
-O navegador, o PC e o Codex não participam do laço operacional. A Vercel executa
-`/api/cron/live-execution` a cada minuto; esse worker é a autoridade para
-reconciliar Binance ↔ ledger e, quando provado seguro, proteger TP, armar a
-próxima BUY e recuperar um ciclo. Seu lease é por `robot_v1_live_runs.id`.
+O navegador, o PC e o Codex não participam do laço operacional. No modo primário
+V7, os coordenadores Node agendam o worker financeiro canônico por shard a cada
+minuto. O worker reconcilia Binance ↔ ledger e, quando provado seguro, protege
+TP, arma a próxima BUY e recupera o ciclo com lease por `robot_v1_live_runs.id`.
+O cron `/api/cron/live-execution` da Vercel pertence à fase de transição, até
+confirmar o handoff de todos os motores para o Node.
 `/api/cron/coinops-capacity` também roda a cada minuto, descobre shards pela
 tabela `executor_shards`, lê heartbeat/CPU/RAM/weight/fila e alerta sobre shard
 offline ou saturação. O `systemd` em cada VPS reinicia o processo executor.
@@ -106,10 +108,10 @@ Confirmar project ref `otdfpmsegjxpqrzisfmi`, schema `coinops`, tenant de
 serviço e branch/main. Aplicar a migration aditiva
 `20260926233241_add_coinops_server_watchdog.sql` antes do deploy Vercel.
 Depois de READY, confirmar cron autenticado, `watchdog_checks` fresco para
-todos os shards, incidentes/deliveries e os nove engines LIVE sem mudança de
-ordens, kill switches ou estratégia. Para rollback, retornar a Vercel ao SHA
-anterior (removendo o cron); manter as duas tabelas como trilha histórica.
-Nunca fazer DROP de incidente ou reverter ordens por causa do watchdog.
+todos os shards, incidentes, entregas e a continuidade dos motores LIVE.
+Se houver rollback do deploy Vercel, conferir a agenda restaurada e as fontes
+de autoridade de cada motor. Preservar ordens, estratégia, gates e as tabelas
+históricas do Watchdog.
 
 ### Retorno de um motor ao coordenador Vercel
 
@@ -132,9 +134,11 @@ owner quando um Node falha.
 
 Confirme o owner pelo relatório de autoridade e pelo evento de reconciliação do
 motor. Coordene o cadastro de novos motores com o fluxo de atribuição antes de
-retirar o cron LIVE. O fallback exige atribuição explícita. O teto de duração da
-rota acompanha o cron LIVE anterior durante rollback e a frequência permanece
-uma vez por minuto.
+retirar o cron LIVE. O fallback exige atribuição explícita. A rota continua
+agendada uma vez por minuto e tem teto de execução de 300 segundos para
+acomodar o rollback. A supervisão técnica continua com prazo de frescor de 180
+segundos e limiar de lentidão de 54 segundos por execução em três conclusões
+consecutivas. Consulte a [política de supervisão](./COINOPS_CONTROL_PLANE_LIVENESS.md).
 
 # TP PREPARED após timeout na ativação (COINOPS_LIVE_SUBMISSION_OUTCOME_UNKNOWN)
 

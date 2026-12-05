@@ -126,5 +126,23 @@ test('direct financial DML runs the real catalog triggers under restricted write
    const rows=await admin(db,`select count(*)::int as n from coinops.robot_v1_live_preparation_events`);assert.equal(rows[0].n,1);
    assert.equal((await admin(db,`select kill_switch from coinops.robot_v1_live_preparations where id='${id(16)}'`))[0].kill_switch,false);
   });
+  await t.test('canonical owner-executed capital mutation keeps original writer proof while legacy Auth role is scoped',async()=>{
+   await db.exec(`reset role;
+    create function coinops.fixture_canonical_preparation_mutation(p_run uuid) returns void language plpgsql security definer set search_path='' as $$
+    declare previous text:=current_setting('request.jwt.claim.role',true);begin
+     perform private.coordinator_assert_rpc_scope(p_run=>p_run);
+     perform set_config('request.jwt.claim.role','service_role',true);
+     update coinops.robot_v1_live_preparations set configured_live_capital_brl=100
+      where trading_engine_id=(select trading_engine_id from coinops.robot_v1_live_runs where id=p_run);
+     perform set_config('request.jwt.claim.role',coalesce(previous,''),true);
+    end;$$;
+    revoke all on function coinops.fixture_canonical_preparation_mutation(uuid) from public;
+    grant execute on function coinops.fixture_canonical_preparation_mutation(uuid) to coinops_coordinator_writer;`);
+   await login(db);await db.query(`select coinops.fixture_canonical_preparation_mutation('${id(11)}')`);
+   assert.equal((await db.query(`select current_setting('request.jwt.claim.role') as role`)).rows[0].role,'');
+   const rows=await admin(db,`select snapshot from coinops.robot_v1_live_preparation_events order by observed_at`);
+   assert.equal(rows.length,2);assert.equal(Number(rows[1].snapshot.configured_live_capital_brl),100);
+   assert.equal(rows[1].snapshot.trading_engine_id,id(12));
+  });
  }finally{await db.close();}
 });
