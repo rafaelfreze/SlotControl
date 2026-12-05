@@ -69,7 +69,7 @@ test("response status/partial failure/disabled are kept distinct; release is has
 test("all critical routes wrap one existing authenticated handler and retain their cadence/configuration", () => {
   for (const job of ["live-execution", "live-monitor", "coinops-watchdog", "coinops-capacity", "coinops-push"] as OperationalJob[]) {
     const source = readFileSync(new URL(`../../app/api/cron/${job}/route.ts`, import.meta.url), "utf8");
-    assert.match(source, new RegExp(`auditOperationalCron\\(request, "${job}", \\(\\) => (?:handleLiveCron|runCron)\\(`));
+    assert.match(source, new RegExp(`auditOperationalCron\\(request, "${job}", \\(\\) =>[\\s\\S]*?(?:handleLiveCron|runCron)\\(`));
     assert.equal((source.match(/auditOperationalCron\(request/g) ?? []).length, 1);
     assert.doesNotMatch(source, /setInterval|setTimeout|trading_enabled|kill_switch/);
   }

@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { dispatchOperationalPush } from "@/lib/coinops-notifications/push-server";
-import { dispatchCapacityPush } from "@/lib/coinops-capacity/capacity-push";
 import { auditOperationalCron } from "@/lib/coinops-observability/job-audit-server";
+import { observeControlPlaneCron } from "@/lib/coinops-observability/liveness-server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -13,7 +12,8 @@ async function runCron(request: NextRequest) {
     return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401 });
   try {
     const [operations, capacity] = await Promise.allSettled([
-      dispatchOperationalPush(), dispatchCapacityPush(),
+      import("@/lib/coinops-notifications/push-server").then(module => module.dispatchOperationalPush()),
+      import("@/lib/coinops-capacity/capacity-push").then(module => module.dispatchCapacityPush()),
     ]);
     if (operations.status === "rejected" || capacity.status === "rejected")
       throw new Error("COINOPS_PUSH_DISPATCH_FAILED");
@@ -28,5 +28,6 @@ async function runCron(request: NextRequest) {
 }
 
 export async function GET(request: NextRequest) {
-  return auditOperationalCron(request, "coinops-push", () => runCron(request));
+  return auditOperationalCron(request, "coinops-push", () =>
+    observeControlPlaneCron(request, "coinops-push", () => runCron(request)));
 }

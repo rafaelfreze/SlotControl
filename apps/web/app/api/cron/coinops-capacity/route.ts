@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { refreshExecutorCapacity } from "@/lib/coinops-capacity/capacity-server";
 import { auditOperationalCron } from "@/lib/coinops-observability/job-audit-server";
+import { observeControlPlaneCron } from "@/lib/coinops-observability/liveness-server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -12,6 +12,7 @@ async function runCron(request: NextRequest) {
   if (!process.env.CRON_SECRET || request.headers.get("authorization") !== `Bearer ${process.env.CRON_SECRET}`)
     return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401 });
   try {
+    const { refreshExecutorCapacity } = await import("@/lib/coinops-capacity/capacity-server");
     return NextResponse.json(await refreshExecutorCapacity(),
       { headers: { "cache-control": "no-store" } });
   } catch (error) {
@@ -24,5 +25,6 @@ async function runCron(request: NextRequest) {
 }
 
 export async function GET(request: NextRequest) {
-  return auditOperationalCron(request, "coinops-capacity", () => runCron(request));
+  return auditOperationalCron(request, "coinops-capacity", () =>
+    observeControlPlaneCron(request, "coinops-capacity", () => runCron(request)));
 }

@@ -115,17 +115,24 @@ function cliPath(candidate) {
 }
 export function createCLI({ path, runner = execute } = {}) {
   const binary = cliPath(path), version = runner(binary, ["--version"]).trim();
-  if (!/^2\.(\d+)\.\d+$/.test(version) || Number(version.split(".")[1]) < 121) fail("SLOT_WORKLOAD_CLI_VERSION_UNSUPPORTED");
+  // CLI3.2's explicit remote selector/output envelope was verified against the
+  // installed official CLI. Unknown major/minor contracts still fail closed.
+  const legacy = /^2\.(\d+)\.\d+$/.test(version) && Number(version.split(".")[1]) >= 121;
+  const current = /^3\.2\.\d+$/.test(version);
+  if (!legacy && !current) fail("SLOT_WORKLOAD_CLI_VERSION_UNSUPPORTED");
   return {
     version,
     verifyProject() {
-      const projects = parseCLIJSON(runner(binary, ["projects", "list", "--output", "json"]));
+      const raw = parseCLIJSON(runner(binary, ["projects", "list", current ? "--output-format" : "--output", "json"]));
+      const projects = current ? raw?.projects : raw;
       const found = Array.isArray(projects) ? projects.filter(row => row.id === REF) : [];
       if (found.length !== 1 || found[0].name !== "OnPlay Platform" || found[0].organization_id !== ORGANIZATION)
         fail("SLOT_WORKLOAD_PROJECT_IDENTITY_DENIED");
     },
     query(sql, field) {
-      const result = parseCLIJSON(runner(binary, ["db", "query", "--linked", "--project-ref", REF, "--output", "json", sql]));
+      const args = current ? ["db", "query", `--remote=${REF}`, "--yes", "--output-format", "json", sql]
+        : ["db", "query", "--linked", "--project-ref", REF, "--output", "json", sql];
+      const result = parseCLIJSON(runner(binary, args));
       if (!object(result) || !Array.isArray(result.rows) || result.rows.length !== 1 || !Object.hasOwn(result.rows[0], field))
         fail("SLOT_WORKLOAD_CLI_ROWS_INVALID");
       return result.rows[0][field];

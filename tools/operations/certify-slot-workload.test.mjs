@@ -102,6 +102,24 @@ test("CLI wrapper enforces exact project/organization and explicit project-ref w
   const wrong = createCLI({ path: "fixture", runner: (_file, args) => args[0] === "--version" ? "2.121.0" : '[{"id":"other"}]' });
   assert.throws(() => wrong.verifyProject(), /PROJECT_IDENTITY_DENIED/);
 });
+test("CLI3.2 preserves exact project/organization with explicit remote and official JSON format", () => {
+  const calls = [];
+  const cli = createCLI({ path: "fixture-supabase", runner(_file,args) {
+    calls.push(args);
+    if(args[0] === "--version") return "3.2.0";
+    if(args[0] === "projects") return JSON.stringify({projects:[{id:"otdfpmsegjxpqrzisfmi",name:"OnPlay Platform",organization_id:"pzgqtvaitaawqgaabxve"}]});
+    return JSON.stringify({boundary:"fixture",rows:[{evidence:{verified:true}}]});
+  }});
+  cli.verifyProject();
+  assert.deepEqual(cli.query("BEGIN READ ONLY; SELECT 1; COMMIT;","evidence"),{verified:true});
+  assert.deepEqual(calls[1],["projects","list","--output-format","json"]);
+  assert.deepEqual(calls[2].slice(0,6),["db","query","--remote=otdfpmsegjxpqrzisfmi","--yes","--output-format","json"]);
+  for(const version of ["3.1.9","3.3.0","4.0.0","3.2.0-beta"])
+    assert.throws(()=>createCLI({path:"fixture",runner:()=>version}),/VERSION_UNSUPPORTED/);
+  const wrong = createCLI({path:"fixture",runner:(_file,args)=>args[0]==="--version"?"3.2.0":JSON.stringify({projects:[{id:"otdfpmsegjxpqrzisfmi",name:"OnPlay Platform",organization_id:"foreign"}]})});
+  assert.throws(()=>wrong.verifyProject(),/PROJECT_IDENTITY_DENIED/);
+});
+
 test("VERIFY is the default, discovers full fleet twice, and performs zero writes", async () => {
   const cli = fakeCLI(), result = await certifySlotWorkload(options(cli));
   assert.equal(result.status, "SLOT_WORKLOAD_VERIFIED_NOT_RECORDED"); assert.equal(result.enabled_shards, 3);
