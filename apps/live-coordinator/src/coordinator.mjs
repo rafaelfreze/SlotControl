@@ -122,9 +122,10 @@ export function createCoordinator({ config, adapter, ownerId = randomUUID(), now
     try { await tick(); }
     finally {
       if (running && !stopping) {
-        // Skip elapsed slots; never queue a burst of overdue cycles.
+        // Start one fresh pass after an overrun has fully drained. Elapsed
+        // intervals are never replayed, and the timer yields before that pass.
         const elapsed = Math.max(0, now() - began);
-        scheduler = timers.setTimeout(scheduledCycle, config.intervalMs - elapsed % config.intervalMs);
+        scheduler = timers.setTimeout(scheduledCycle, Math.max(0, config.intervalMs - elapsed));
       }
     }
   }

@@ -82,18 +82,54 @@ test("canonical crash is reported once without automatic retry, leaked errors or
   await f.worker.stop(); assert.equal(executions, 1); assert.equal(JSON.stringify(f.events).includes("PRIVATE"), false);
 });
 
-test("protocol2 scheduling skips elapsed intervals and never queues missed cycles in a burst", async () => {
-  let clock = 0, sequence = 0, executions = 0; const scheduled = new Map(), entered = deferred(), finish = deferred();
+test("protocol2 cadence starts one fresh pass after drain without replay, overlap or an extra idle interval", async t => {
+  for (const [elapsed, wait] of [[12_000, 48_000], [60_000, 0], [62_356, 0], [240_000, 0]]) {
+    await t.test(`cycle lasting ${elapsed}ms waits ${wait}ms after drain`, async () => {
+      let clock = 0, sequence = 0, executions = 0, active = 0, peakActive = 0;
+      const scheduled = new Map(), firstEntered = deferred(), firstFinish = deferred(), secondEntered = deferred(), secondFinish = deferred();
+      const timers = { setTimeout(callback, ms) { const id = ++sequence; scheduled.set(id, { callback, at: clock + ms }); return id; },
+        clearTimeout(id) { scheduled.delete(id); } };
+      const f = fixture({ execute: async () => {
+        executions++; active++; peakActive = Math.max(peakActive, active);
+        const entered = executions === 1 ? firstEntered : secondEntered;
+        const finish = executions === 1 ? firstFinish : secondFinish;
+        entered.resolve(); await finish.promise; active--; return { status: "COMPLETED" };
+      } }, { cycleTimeoutMs: 600_000 }, { now: () => clock, timers });
+      f.worker.start(); const [firstId, first] = [...scheduled.entries()][0];
+      scheduled.delete(firstId); clock = first.at;
+      const current = first.callback(); await firstEntered.promise;
+      clock += elapsed;
+      assert.equal((await f.worker.tick()).status, "TICK_ALREADY_RUNNING");
+      assert.equal(executions, 1); assert.equal(f.worker.status().cycles, 0);
+      firstFinish.resolve(); await current;
+      assert.equal(active, 0); assert.equal(executions, 1); assert.equal(scheduled.size, 1);
+      const [nextId, next] = [...scheduled.entries()][0];
+      assert.equal(next.at, clock + wait);
+      scheduled.delete(nextId); clock = next.at;
+      const fresh = next.callback(); await secondEntered.promise;
+      assert.equal(executions, 2); assert.equal(peakActive, 1);
+      assert.equal(f.effects.filter(effect => effect === "readiness").length, 2);
+      assert.equal((await f.worker.tick()).status, "TICK_ALREADY_RUNNING");
+      let drained = false; const stop = f.worker.stop().then(() => { drained = true; });
+      await Promise.resolve(); assert.equal(drained, false); assert.equal(active, 1);
+      secondFinish.resolve(); await fresh; await stop;
+      assert.equal(executions, 2); assert.equal(active, 0); assert.equal(scheduled.size, 0);
+      assert.equal(f.worker.status().phase, "STOPPED");
+    });
+  }
+});
+
+test("stop removes a fresh overrun callback before another partition can begin", async () => {
+  let clock = 0, sequence = 0, executions = 0; const scheduled = new Map();
   const timers = { setTimeout(callback, ms) { const id = ++sequence; scheduled.set(id, { callback, at: clock + ms }); return id; },
     clearTimeout(id) { scheduled.delete(id); } };
-  const f = fixture({ execute: async () => { executions++; entered.resolve(); await finish.promise; return { status: "COMPLETED" }; } },
+  const f = fixture({ execute: async () => { executions++; clock += 240_000; return { status: "COMPLETED" }; } },
     { cycleTimeoutMs: 600_000 }, { now: () => clock, timers });
   f.worker.start(); const [id, first] = [...scheduled.entries()][0]; scheduled.delete(id); clock = first.at;
-  const current = first.callback(); await entered.promise;
-  clock += 210_000; finish.resolve(); await current;
-  assert.equal(executions, 1); assert.equal(scheduled.size, 1);
-  assert.equal([...scheduled.values()][0].at - clock, 30_000);
+  await first.callback(); assert.equal(executions, 1); assert.equal(scheduled.size, 1);
+  const next = [...scheduled.values()][0]; assert.equal(next.at, clock);
   await f.worker.stop(); assert.equal(scheduled.size, 0);
+  await next.callback(); assert.equal(executions, 1); assert.equal(f.worker.status().phase, "STOPPED");
 });
 
 test("protocol1 is explicitly fixture-only for LIVE while SHADOW remains compatible", async () => {
