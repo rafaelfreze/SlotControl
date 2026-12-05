@@ -21,7 +21,7 @@ estratégia financeira, ledger, recovery de ordens ou cliente Binance paralelo.
 
 ## Evidência Linux isolada da V6
 
-O bundle do núcleo canônico (72 módulos ESM, sem servidor Next) foi executado
+O bundle do núcleo canônico (73 módulos ESM, sem servidor Next) foi executado
 com Node v24.21.0 em ambos os hosts existentes, em unidades transitórias com
 PrivateNetwork, DynamicUser, cofres/configuração inacessíveis, CPU limitada a
 20% e MemoryMax de 256 MiB. O replay usou somente fixtures: duas rodadas das
@@ -29,12 +29,18 @@ partições de 8 e 10 motores, falha de leitura 503 e resposta de auditoria perd
 Os quatro cenários passaram nos dois hosts, sem tentativa financeira, mutação
 de Production ou alteração do PID do executor operacional.
 
-Pico de RSS pelo processo: 108.584 KiB no host 01 e 104.304 KiB no host 02.
-CPU observada no replay: 3,340 s e 3,446 s, respectivamente. Os 13 testes do
+Pico de RSS pelo processo no replay V4: 107.392 KiB no host 01 e 105.064 KiB no host 02.
+CPU observada no replay: 3,099 s e 3,436 s, respectivamente. Os 13 testes do
 agendador também passaram no Linux 02. São medidas amostrais de replay curto,
 não p99, teste de rede real ou certificação de carga extrema/autoridade LIVE.
 O bundle de fixture marca WORKING_TREE, possui I/O substituído explicitamente
 e é recusado pelo runner de Production. Evidências privadas não integram o Git.
+O transporte V4 comprovou 36 invocações por host com primeiro GET completo em
+cada uma; 16/20 leituras iniciais e 96/120 reusos frescamente validados nas duas
+partições. Cache de configuração não atravessa ciclos. Ordens/slots/contas são
+novas em todos os pacotes. As cinco regressões adicionais de fixture verificam
+alteração de estado financeiro sem alteração da configuração e invalidação do
+dicionário quando seu conteúdo muda. Nenhum desses testes certifica fence nativo.
 
 ## Contrato do adaptador canônico
 

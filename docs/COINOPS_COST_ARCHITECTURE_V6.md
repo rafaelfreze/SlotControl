@@ -14,7 +14,7 @@ cliente e mantêm a descoberta de todos os shards. A partição limita somente o
 trabalho; saldo, exposição e orçamento Binance por conta continuam globais.
 Descoberta com identidade de outro shard é rejeitada antes da reconciliação.
 
-## Ledger: protocolo de transporte 3
+## Ledger: protocolos de transporte 3 e 4
 
 `coinops.read_live_ledger_snapshot_compact_v3` é GET, STABLE e SECURITY INVOKER,
 com search_path vazio e EXECUTE exclusivo de service_role. Não modifica rows,
@@ -36,6 +36,34 @@ uma alteração de transporte não reescreve snapshots nem metas históricas.
 
 Rollback: publicar o leitor V2 anterior. Manter o RPC V2 e a função V3 aditiva;
 não reverter dados nem apagar histórico.
+
+### Validação fresca do dicionário (V4)
+
+O medidor por invocação identificou reenvio relevante de configurações iguais
+entre etapas da mesma reconciliação. O leitor V4 sempre consulta novamente as
+ordens, slots e contas no PostgreSQL. Calcula SHA-256 sobre a representação
+canônica exata do dicionário completo e seu namespace run/tenant/engine, no
+mesmo snapshot MVCC. A prova inclui ordem dos elementos, escala decimal e a
+distinção entre SQL NULL e JSON null.
+
+Somente se o SHA atual corresponder ao enviado pelo cliente o RPC omite as três
+arrays de configurações. As linhas financeiras, status, quantidade, taxas,
+saldos, posições, paginação e ownership nunca são omitidos ou reutilizados.
+A leitura inicial e qualquer alteração do dicionário retornam o corpo completo.
+O protocolo continua GET, STABLE, INVOKER e service-only; não há cache no banco.
+
+O contexto AsyncLocalStorage nasce após claim e validação do run no reconciliador
+canônico. Conserva no máximo um dicionário privado, clonado e congelado; desaparece
+em finally. Reconciliações concorrentes, outro engine, retry de um novo ciclo e
+sucessor de run não compartilham esse contexto. A resposta omitida exige escopo,
+SHA enviado, SHA persistido somente em memória e nova prova do servidor exatos.
+Ausência de contexto/prova, referências inválidas e corpo conflitante falham
+fechados. Não há fallback para um dicionário anterior se a resposta for inválida.
+
+Auditoria e recuperação fora desse contexto recebem sempre o pacote completo.
+Elas não precisam de cache para continuar funcionando. Cada ordem decodificada
+retorna objetos independentes e passa pelos mesmos guardas financeiros existentes.
+Rollback do transporte V4 é o leitor V3, sem modificar dados nem remover funções.
 
 ## Atribuição de payload
 
@@ -90,6 +118,10 @@ cd apps/web
 node --experimental-strip-types --test lib/execution/compact-ledger-v3.test.ts lib/execution/live-ledger-read.test.ts lib/execution/live-read-recovery-server.test.ts lib/execution/live-cron-partition.test.ts
 cd ../..
 node --experimental-strip-types --test tools/testing/live-ledger-snapshot-v3.test.mjs tools/testing/data-io-audit-sql.test.mjs
+node --experimental-strip-types --test tools/testing/live-ledger-snapshot-v4.test.mjs
+cd apps/web
+node --experimental-strip-types --test lib/execution/live-ledger-dictionary-scope.test.ts
+cd ../..
 node --experimental-strip-types --test tools/testing/hundred-fills-reconciliation.test.mjs
 cd apps/live-coordinator
 npm.cmd test

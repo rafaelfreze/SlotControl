@@ -7,7 +7,7 @@ import { assertPhysicalLedger, boundedLedgerRead, observeLedgerRecord, observeLe
 import * as readErrors from "./live-read-error.ts";
 import { mayRecoverReadOutage, verifiedReadRecoveryAlert } from "./live-read-recovery.ts";
 import { completeLedgerRead } from "./complete-ledger-read.ts";
-import { decodeCompactLedgerOrdersV3 } from "./compact-ledger-v3.ts";
+import { decodeCompactLedgerOrdersV4, knownLiveLedgerDictionarySha256, withLiveLedgerDictionaryScope } from "./live-ledger-dictionary-scope.ts";
 import { readLiveExposure } from "./live-exposure-read.ts";
 import { resolveAccountBudgetAlert, AccountBudgetAlertResolutionError } from "./live-account-budget-alert.ts";
 import * as slotTopology from "./engine-slot-topology.ts";
@@ -273,7 +273,7 @@ function fixture(engine: string, failures: Record<string, { code: string; status
     robot_v1_live_orders: Array.from({ length: manyOrders ? 1201 : 1 }, (_, i) => ({ ...scope, id: `${engine}:order:${i}` })),
   };
   const service = { rpc(name: string, args: Record<string, string>, options: { get: boolean }) {
-    assert.equal(name, "read_live_ledger_snapshot_compact_v3"); assert.deepEqual(options, { get: true });
+    assert.equal(name, "read_live_ledger_snapshot_compact_v4"); assert.deepEqual(options, { get: true });
     assert.deepEqual(args, { p_run_id: run.id, p_tenant_id: scope.tenant_id, p_engine_id: engine });
     reads.push(name); const attempt = attempts[name] = (attempts[name] ?? 0) + 1;
     const failure = failures[name];
@@ -281,7 +281,7 @@ function fixture(engine: string, failures: Record<string, { code: string; status
       assert.ok(signal instanceof AbortSignal);
       return failure && attempt === 1 ? { data: null, error: { code: failure.code }, status: failure.status }
         : { data: { slots: rows.robot_v1_live_slots, accounts: rows.robot_v1_live_slot_accounts,
-          transport_version: 3, order_configs: [[null, null, null]], price_sources: [], priority_assignments: [], orders: rows.robot_v1_live_orders.slice(0, 500)
+          transport_version: 4, dictionary_sha256: "a".repeat(64), dictionary_unchanged: false, dictionary_scope: { run_id: run.id, tenant_id: scope.tenant_id, trading_engine_id: engine }, order_configs: [[null, null, null]], price_sources: [], priority_assignments: [], orders: rows.robot_v1_live_orders.slice(0, 500)
             .map(row => ({ ...row, config_snapshot_ref: 0 })) }, error: null, status: 200 };
     } };
   }, from(table: string) {
@@ -300,7 +300,7 @@ function fixture(engine: string, failures: Record<string, { code: string; status
     return chain;
   } };
   const deps: Record<string, unknown> = { "./live-read-error": readErrors,
-    "./compact-ledger-v3": { decodeCompactLedgerOrdersV3 },
+    "./live-ledger-dictionary-scope": { decodeCompactLedgerOrdersV4, knownLiveLedgerDictionarySha256, withLiveLedgerDictionaryScope },
     "./engine-slot-topology": slotTopology,
     "./live-account-budget-alert": { resolveAccountBudgetAlert, AccountBudgetAlertResolutionError },
     "./live-exposure-read": { readLiveExposure },
@@ -321,7 +321,7 @@ test("real runRows pages full history, retries a complete read and isolates the 
     const ledger = await f.read();
     assert.equal(ledger.orders.length, 1201);
     assert.ok(ledger.orders.every(row => row.id.startsWith(`${engine}:`)));
-    assert.deepEqual(f.reads, ["read_live_ledger_snapshot_compact_v3", "robot_v1_live_orders", "read_live_ledger_snapshot_compact_v3",
+    assert.deepEqual(f.reads, ["read_live_ledger_snapshot_compact_v4", "robot_v1_live_orders", "read_live_ledger_snapshot_compact_v4",
       "robot_v1_live_orders", "robot_v1_live_orders"]);
   }
 });
@@ -331,11 +331,11 @@ test("each stage reads new ledger data in one GET for the first page", async () 
   assert.equal((await f.read()).orders.length, 1);
   f.rows.robot_v1_live_orders.push({ ...f.rows.robot_v1_live_orders[0], id: "a:new" });
   assert.equal((await f.read()).orders.length, 2);
-  assert.deepEqual(f.reads, ["read_live_ledger_snapshot_compact_v3", "read_live_ledger_snapshot_compact_v3"]);
+  assert.deepEqual(f.reads, ["read_live_ledger_snapshot_compact_v4", "read_live_ledger_snapshot_compact_v4"]);
 });
 
 test("a snapshot permission error or incomplete physical data cannot pass", async () => {
-  const f = fixture("a", { read_live_ledger_snapshot_compact_v3: { code: "42501", status: 403 } });
+  const f = fixture("a", { read_live_ledger_snapshot_compact_v4: { code: "42501", status: 403 } });
   await assert.rejects(f.read(), readErrors.LiveLedgerReadFailed);
   assert.equal(f.reads.length, 1);
   const missing = fixture("b"); missing.rows.robot_v1_live_slots.pop();

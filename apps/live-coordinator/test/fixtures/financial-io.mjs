@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
 const uuid = (prefix, n) => `${prefix}0000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -10,9 +10,10 @@ export function createFixture({ count = 18, ioMs = 1, strategyVersion, priorityP
     exchange_accounts: [], trading_engines: [], robot_v1_live_runs: [], robot_v1_live_preparations: [],
     robot_v1_live_events: [], robot_v1_live_alerts: [], robot_v1_ath_profiles: [], account_quote_caps: [],
     robot_v1_live_slots: [], robot_v1_live_orders: [] };
-  const ledgers = new Map(), stats = { db_reads: 0, metadata_writes: 0, client_factory_calls: 0,
+  const ledgers = new Map(), dictionaryRequests = [], stats = { db_reads: 0, metadata_writes: 0, client_factory_calls: 0,
     clients_created: 1, state_reads: 0, order_reads: 0, batch_reads: 0, market_reads: 0,
-    active_io: 0, peak_io: 0, financial_writes: 0, financial_attempts: 0, control_writes: [], unexpected: [] };
+    active_io: 0, peak_io: 0, financial_writes: 0, financial_attempts: 0, control_writes: [], unexpected: [],
+    full_dictionary_reads: 0, dictionary_reuses: 0 };
   async function io() { stats.active_io++; stats.peak_io = Math.max(stats.peak_io, stats.active_io);
     try { if (ioMs) await delay(ioMs); } finally { stats.active_io--; } }
   for (let index = 0; index < count; index++) {
@@ -113,13 +114,33 @@ export function createFixture({ count = 18, ioMs = 1, strategyVersion, priorityP
   }
   const client = { from: query, rpc(name, args) {
     const p = (async () => { await io(); stats.db_reads++;
-      if (name === "read_live_ledger_snapshot_compact_v3") {
+      if (["read_live_ledger_snapshot_compact_v3", "read_live_ledger_snapshot_compact_v4"].includes(name)) {
         const run = tables.robot_v1_live_runs.find(r => r.id === args.p_run_id);
         if (!run || run.tenant_id !== args.p_tenant_id || run.trading_engine_id !== args.p_engine_id) throw Error("OFFLINE_RPC_SCOPE_MISMATCH");
         const ledger = clone(ledgers.get(run.id));
-        return { data: { ...ledger, transport_version: 3,
-          order_configs: [[ledger.orders[0]?.config_snapshot ?? null, null, null]], price_sources: [], priority_assignments: [],
-          orders: ledger.orders.map(({ config_snapshot, ...order }) => ({ ...order, config_snapshot_ref: 0 })) }, error: null, status: 200 };
+        const refs = new Map(), orderConfigs = [];
+        const orders = ledger.orders.map(({ config_snapshot, ...order }) => {
+          const config = config_snapshot ?? null, key = JSON.stringify(config);
+          if (!refs.has(key)) { refs.set(key, orderConfigs.length); orderConfigs.push([config, null, null]); }
+          return { ...order, config_snapshot_ref: refs.get(key) };
+        });
+        const dictionary = { order_configs: orderConfigs, price_sources: [], priority_assignments: [] };
+        if (name === "read_live_ledger_snapshot_compact_v3")
+          return { data: { slots: ledger.slots, accounts: ledger.accounts, orders, transport_version: 3, ...dictionary }, error: null, status: 200 };
+        const known = args.p_known_dictionary_sha256 ?? null;
+        if (known !== null && !/^[a-f0-9]{64}$/.test(known)) throw Error("OFFLINE_DICTIONARY_PROOF_INVALID");
+        // Fixture-server checksum is opaque and authoritative only inside the
+        // isolated test. PostgreSQL jsonb/hash parity has its own SQL tests.
+        const dictionaryScope = { run_id: run.id, tenant_id: run.tenant_id, trading_engine_id: run.trading_engine_id };
+        const dictionarySha256 = createHash("sha256").update(JSON.stringify({ transport_version: 4,
+          dictionary_scope: dictionaryScope, ...dictionary })).digest("hex");
+        const unchanged = known === dictionarySha256;
+        stats[unchanged ? "dictionary_reuses" : "full_dictionary_reads"]++;
+        dictionaryRequests.push(Object.freeze({ run_id: run.id, known, sha256: dictionarySha256, unchanged }));
+        return { data: { slots: ledger.slots, accounts: ledger.accounts, orders, transport_version: 4,
+          dictionary_sha256: dictionarySha256, dictionary_unchanged: unchanged,
+          dictionary_scope: dictionaryScope,
+          ...(unchanged ? {} : dictionary) }, error: null, status: 200 };
       }
       throw Error(`OFFLINE_UNIMPLEMENTED_RPC:${name}`);
     })(); return Object.assign(p, { abortSignal() { return this; } });
@@ -128,7 +149,7 @@ export function createFixture({ count = 18, ioMs = 1, strategyVersion, priorityP
     if (!order) throw Error("OFFLINE_ORDER_OWNERSHIP_MISMATCH");
     return { orderId: order.exchange_order_id, clientOrderId: cid, symbol: run.symbol, side: order.side,
       status: order.status, executedQuantity: order.executed_quantity, cumulativeQuoteQuantity: order.cumulative_quote, price: order.price }; };
-  return { scope, tables, ledgers, stats, io, createClient() { stats.client_factory_calls++; return client; },
+  return { scope, tables, ledgers, stats, dictionaryRequests, io, createClient() { stats.client_factory_calls++; return client; },
     async readLiveExecutorState(scope) { await io(); stats.state_reads++; const run = scopeRun(scope);
       return { ...clone(run), balances: [{ asset: "BRL", free: 10000, locked: 0, total: 10000 }, { asset: "BNB", free: 1, locked: 0, total: 1 }],
         filters: { symbol: run.symbol, baseAsset: "SOL", quoteAsset: "BRL", quantityStep: .001, minQuantity: .001, maxQuantity: 100000, minNotional: 10, priceTick: .1 },

@@ -1,7 +1,8 @@
 import { randomUUID, createHash } from "node:crypto";
 import { LiveReadUnavailable, liveFailureEvidence } from "./live-read-error";
 import { boundedLedgerRead, observeLedgerRows, observeLedgerRecord, assertPhysicalLedger } from "./live-ledger-read";
-import { decodeCompactLedgerOrdersV3 } from "./compact-ledger-v3";
+import { decodeCompactLedgerOrdersV4, knownLiveLedgerDictionarySha256,
+  withLiveLedgerDictionaryScope } from "./live-ledger-dictionary-scope";
 
 import { planAthLadder } from "./ath-ladder";
 import { loadAthProfile, refreshAthProfile, type AthProfileRow } from "./ath-profile-server";
@@ -206,15 +207,19 @@ async function runRows(service: Service, run: Run) {
   const engine = run.engine;
   if (!engine) throw new Error("COINOPS_LIVE_ENGINE_UNRESOLVED");
   return boundedLedgerRead(async (deadline, attempt) => {
+    const dictionaryScope = { run_id: run.id, tenant_id: run.tenant_id, trading_engine_id: run.trading_engine_id };
+    const knownDictionary = knownLiveLedgerDictionarySha256(dictionaryScope);
     const snapshot = await observeLedgerRecord<{ slots: Slot[]; accounts: Account[]; orders: unknown;
-      transport_version: unknown; order_configs: unknown; price_sources: unknown; priority_assignments: unknown }>("run_snapshot",
-      service.rpc("read_live_ledger_snapshot_compact_v3", { p_run_id: run.id, p_tenant_id: run.tenant_id,
-        p_engine_id: run.trading_engine_id }, { get: true }).abortSignal(deadline),
+      transport_version: unknown; order_configs: unknown; price_sources: unknown; priority_assignments: unknown;
+      dictionary_scope: unknown; dictionary_sha256: unknown; dictionary_unchanged: unknown }>("run_snapshot",
+      service.rpc("read_live_ledger_snapshot_compact_v4", { p_run_id: run.id, p_tenant_id: run.tenant_id,
+        p_engine_id: run.trading_engine_id,
+        ...(knownDictionary ? { p_known_dictionary_sha256: knownDictionary } : {}) }, { get: true }).abortSignal(deadline),
       deadline, attempt, "COINOPS_LIVE_LEDGER_INCOMPLETE");
     const { slots, accounts } = snapshot;
     if (!Array.isArray(slots) || !Array.isArray(accounts) || !Array.isArray(snapshot.orders))
       throw new Error("COINOPS_LIVE_LEDGER_INCOMPLETE");
-    const firstOrders = decodeCompactLedgerOrdersV3<Order>(snapshot);
+    const firstOrders = decodeCompactLedgerOrdersV4<Order>(snapshot, dictionaryScope, knownDictionary);
     const slotCount = configuredEngineSlotCount(engine);
     assertPhysicalLedger(slots, slotCount); assertPhysicalLedger(accounts, slotCount);
     // A full first page still requires an authoritative continuation. No
@@ -2190,7 +2195,9 @@ async function advanceLiveRunOnce(runId: string, source: string): Promise<LiveAd
     await validateRunEngine(service, run);
     if (run.symbol !== `${run.asset}${run.quote_asset}` || run.strategy_version !== STRATEGY_VERSION)
       throw new Error("COINOPS_LIVE_RUN_IDENTITY_INVALID");
-    return await withLiveObservationRetryBudget(run, async () => {
+    return await withLiveObservationRetryBudget(run, () => withLiveLedgerDictionaryScope({
+      run_id: run.id, tenant_id: run.tenant_id, trading_engine_id: run.trading_engine_id,
+    }, async () => {
     let ledger = await runRows(service, run);
     // Logical slots are not concurrent BUYs. A large engine protects the
     // entry it just observed before spending another entry/retry envelope.
@@ -2392,7 +2399,7 @@ async function advanceLiveRunOnce(runId: string, source: string): Promise<LiveAd
     if (held.error) throw new Error("COINOPS_LIVE_TRANSIENT_ALERT_RESOLUTION_FAILED");
     reconciliationComplete = true;
     return { status: "OK", next } as LiveAdvanceResult;
-    });
+    }));
   } catch (error) {
     if (error instanceof Error && error.message === "COINOPS_LIVE_FILLED_DURING_SNAPSHOT") {
       // The next official tick starts at RECONCILE_ORDERS and credits the fill

@@ -13,7 +13,7 @@ import * as ownership from "../../apps/web/lib/execution/operator-context.ts";
 import * as shortcut from "../../apps/web/lib/execution/live-reconciliation-shortcut.ts";
 import * as strategy from "../../apps/web/lib/execution/strategy-engine.ts";
 import { completeLedgerRead } from "../../apps/web/lib/execution/complete-ledger-read.ts";
-import { decodeCompactLedgerOrdersV3 } from "../../apps/web/lib/execution/compact-ledger-v3.ts";
+import * as dictionaryScope from "../../apps/web/lib/execution/live-ledger-dictionary-scope.ts";
 import * as webTransport from "../../apps/web/lib/execution/live-executor-transport.ts";
 import { withLiveObservationRetryBudget } from "../../apps/web/lib/execution/live-observation-retry-budget.ts";
 
@@ -73,7 +73,7 @@ async function fixture({ slotCount = 100, slotCapital = 11, normalSpacingRate = 
   // exact distributed scheduler or a Production latency measurement. The
   // separate paced mode really awaits scaled I/O delays to exercise workers.
   const metrics = { sql:0, sync:0, credit:0, renew:0, ackCalls:0, completeCalls:0, modeledLatencyMs:0,
-    observationsInFlight:0,peakObservationsInFlight:0 };
+    observationsInFlight:0,peakObservationsInFlight:0,dictionaryFull:0,dictionaryUnchanged:0 };
   let recording = false;
   let pacedStarted=performance.now();
   const modeledElapsed=()=>pacedLatencyScale ? Math.round((performance.now()-pacedStarted)*pacedLatencyScale) : metrics.modeledLatencyMs;
@@ -93,6 +93,7 @@ async function fixture({ slotCount = 100, slotCapital = 11, normalSpacingRate = 
   await db.exec(read("supabase/migrations/20261205162500_coinops_compact_ledger_snapshot.sql"));
   await db.exec(read("supabase/migrations/20261205163200_coinops_compact_ledger_ranked_dictionary.sql"));
   await db.exec(read("supabase/migrations/20261205165553_coinops_compact_ledger_structural_dictionary.sql"));
+  await db.exec(read("supabase/migrations/20261205173548_coinops_compact_ledger_fresh_dictionary_validation.sql"));
   await db.exec(`create unique index test_events_natural on coinops.robot_v1_live_events(run_id,event_key);
     create table coinops.robot_v1_live_fills(id uuid default gen_random_uuid(),order_id uuid,product_id uuid,tenant_id uuid,user_id uuid,
       operator_id uuid,exchange_account_id uuid,trading_engine_id uuid,symbol text,exchange_trade_id text,
@@ -261,10 +262,14 @@ async function fixture({ slotCount = 100, slotCapital = 11, normalSpacingRate = 
       maybeSingle:()=>execute(true),single:()=>execute(true),then:done=>execute(false).then(done)};
     return chain;
   }, rpc(name,input,options) {
-    if(name==="read_live_ledger_snapshot_compact_v3") {
+    if(name==="read_live_ledger_snapshot_compact_v4") {
       assert.deepEqual(options,{get:true});
-      return {abortSignal:async()=>({data:(await query("select coinops.read_live_ledger_snapshot_compact_v3($1,$2,$3) as ledger",
-        [input.p_run_id,input.p_tenant_id,input.p_engine_id]))[0].ledger,error:null})};
+      return {abortSignal:async()=>{
+        const data=(await query("select coinops.read_live_ledger_snapshot_compact_v4($1,$2,$3,$4) as ledger",
+          [input.p_run_id,input.p_tenant_id,input.p_engine_id,input.p_known_dictionary_sha256??null]))[0].ledger;
+        if(recording)metrics[data.dictionary_unchanged?"dictionaryUnchanged":"dictionaryFull"]++;
+        return {data,error:null};
+      }};
     }
     return writeFixtureRpc(name,input);
   } };
@@ -291,7 +296,7 @@ async function fixture({ slotCount = 100, slotCapital = 11, normalSpacingRate = 
   });
   const budget = compile("apps/web/lib/execution/account-order-budget-server.ts",{});
   const deps = {"node:crypto":{createHash,randomUUID},"./engine-slot-topology":topology,"./live-ledger-read":ledgerRead,
-    "./compact-ledger-v3": { decodeCompactLedgerOrdersV3 },
+    "./live-ledger-dictionary-scope": dictionaryScope,
     "./live-read-error":readErrors,"./complete-ledger-read":{completeLedgerRead},"./robot-v1-live-cycle":cycle,
     "./operator-context":ownership,"./strategy-engine":strategy,"./live-reconciliation-shortcut":shortcut,
     "../supabase/env":{getCoinOpsServiceTenantId:()=>id(91),getSupabaseDataSchema:()=>"coinops"},
@@ -328,14 +333,15 @@ async function fixture({ slotCount = 100, slotCapital = 11, normalSpacingRate = 
 }
 
 async function reconcilePhase(f) {
-  return withLiveObservationRetryBudget(f.run,async()=>{
+  return withLiveObservationRetryBudget(f.run,()=>dictionaryScope.withLiveLedgerDictionaryScope({
+    run_id:f.run.id,tenant_id:f.run.tenant_id,trading_engine_id:f.run.trading_engine_id },async()=>{
     const rows=await f.api.runRows(f.service,f.run);
     const initial=await f.state();
     const fee=f.api.createReconciliationFeeValuation(f.run,initial);
     const processed=await f.api.reconcileAcknowledgedSellOrders(f.service,f.run,rows.orders,fee);
     for(const row of rows.orders) if(!processed.has(row.id))await f.api.reconcileOrder(f.service,f.run,row,fee);
     return f.api.runRows(f.service,f.run);
-  });
+  }));
 }
 
 export { fixture as createHundredFillFixture, reconcilePhase };

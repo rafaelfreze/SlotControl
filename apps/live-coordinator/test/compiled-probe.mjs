@@ -20,6 +20,24 @@ const imported = performance.now(), cpu = process.cpuUsage(), cases = [];
 const originalInfo = console.info, originalError = console.error, logs = { info: 0, error: 0 };
 console.info = () => { logs.info++; }; console.error = () => { logs.error++; };
 let maxRss = process.memoryUsage().rss;
+function assertInvocationProof(fixture, from, engines) {
+  const grouped = new Map();
+  for (const request of fixture.dictionaryRequests.slice(from)) {
+    if (!grouped.has(request.run_id)) grouped.set(request.run_id, []);
+    grouped.get(request.run_id).push(request);
+  }
+  assert.equal(grouped.size, engines, "each claimed engine must read its own ledger");
+  for (const requests of grouped.values()) {
+    assert.equal(requests[0].known, null, "the first read of each invocation must be cold, including the next cycle");
+    assert.equal(requests[0].unchanged, false);
+    assert.ok(requests.length > 1, "the canonical healthy path must exercise validated dictionary reuse");
+    for (const request of requests.slice(1)) {
+      assert.equal(request.known, request.sha256, "reuse must present the exact authoritative proof for this engine");
+      assert.equal(request.unchanged, true);
+    }
+  }
+  return grouped.size;
+}
 try {
   for (const shardId of ["executor-01", "executor-02"]) {
     const fixture = createFixture({ count: 18, ioMs: 0, strategyVersion: canonical.STRATEGY_VERSION,
@@ -28,19 +46,23 @@ try {
     process.env.SUPABASE_DATA_SCHEMA = "coinops"; process.env.COINOPS_SERVICE_TENANT_ID = fixture.scope.tenant_id;
     process.env.COINOPS_LIVE_CRON_ENABLED = "true"; process.env.CRON_SECRET = "offline-fixture-not-a-credential";
     const ledgerBefore = JSON.stringify([...fixture.ledgers.values()]);
-    let last;
+    let last, dictionaryInvocations = 0;
     for (let round = 0; round < rounds; round++) {
+      const dictionaryFrom = fixture.dictionaryRequests.length;
       const response = await canonical.handleLiveCron(new Request("http://offline.invalid/cron", {
         headers: { authorization: "Bearer offline-fixture-not-a-credential" } }), "EXECUTION", { executorShardId: shardId });
       last = await response.json(); assert.equal(response.status, 200, JSON.stringify(last));
       assert.equal(last.reports.length, shardId === "executor-01" ? 8 : 10);
       assert.ok(last.reports.every(r => r.executor_shard_id === shardId && r.status === "OK"));
+      dictionaryInvocations += assertInvocationProof(fixture, dictionaryFrom, last.reports.length);
       maxRss = Math.max(maxRss, process.memoryUsage().rss);
     }
     assert.equal(fixture.stats.financial_attempts, 0); assert.equal(fixture.stats.financial_writes, 0);
     assert.equal(JSON.stringify([...fixture.ledgers.values()]), ledgerBefore);
     assert.equal(fixture.stats.control_writes.length, 0);
-    cases.push({ shard: shardId, engines: last.reports.length, rounds, status: "PASS", stats: fixture.stats });
+    assert.ok(fixture.stats.full_dictionary_reads > 0); assert.ok(fixture.stats.dictionary_reuses > 0);
+    cases.push({ shard: shardId, engines: last.reports.length, rounds, status: "PASS",
+      dictionary_invocations_checked: dictionaryInvocations, stats: fixture.stats });
   }
   for (const failure of ["state-503", "audit-lost-ack"]) {
     const fixture = createFixture({ count: 18, ioMs: 0, strategyVersion: canonical.STRATEGY_VERSION,
