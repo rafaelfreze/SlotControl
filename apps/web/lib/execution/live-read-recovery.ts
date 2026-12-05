@@ -127,7 +127,7 @@ export function assertAuditEventRecoveryEvidence(incident: ReadRecoveryAlert, ru
 const EXPOSURE_READ_PATHS = ["ledger/exposure_runs", "ledger/exposure_engines",
   "ledger/exposure_slots", "ledger/exposure_orders"];
 const BINDING_READ_PATHS = ["executor_binding/operator", "executor_binding/account",
-  "executor_binding/engine", "executor_binding/shard"];
+  "executor_binding/engine", "executor_binding/shard", "executor_binding/snapshot"];
 const BUDGET_ALERT_READ_PATHS = ["ledger/account_budget_alert", "ledger/account_budget_decision",
   "ledger/account_budget_reservation"];
 const CAPITAL_AUDIT_READ_PATH = "ledger/capital_refresh_events";

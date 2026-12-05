@@ -1,5 +1,5 @@
 import { isIP } from "node:net";
-import { boundedExecutorBindingRead, completeExecutorBindingFacts, observeExecutorBindingRecord } from "./executor-binding-read.ts";
+import { boundedExecutorBindingRead, observeExecutorBindingRecord } from "./executor-binding-read.ts";
 
 export type ExecutorShardConfig = {
   shardId: string; ip: string; base: string; secret: string; validatedVersion?: string;
@@ -128,6 +128,8 @@ export function resolveExecutorShard(shardId: string, env: Environment = process
 type BoundAccount = { id: string; operator_id: string; executor_shard_id: string };
 type BoundOperator = { id: string; tenant_id: string; status: string };
 type BoundEngine = { id: string; operator_id: string; exchange_account_id: string; executor_shard_id: string };
+type EngineBindingSnapshot = { operator: BoundOperator; account: Pick<BoundAccount, "id" | "operator_id">;
+  engine: BoundEngine; shard: { id: string; egress_ipv4: string } };
 type BoundConnection = { operator_id: string; exchange_account_id: string; executor_shard_id: string;
   environment: string; credential_ref: string; status: string; validation_evidence: Record<string, unknown> };
 type CandidateAccount = { id: string; operator_id: string; status: string;
@@ -280,28 +282,15 @@ export async function resolveExecutorForEngine(operatorId: string, accountId: st
       const { createServiceRoleClient } = await import("../supabase/service-role");
       const service = createServiceRoleClient();
       return boundedExecutorBindingRead(async (deadline, attempt) => {
-        const [operator, account, engine] = await completeExecutorBindingFacts([
-          observeExecutorBindingRecord<BoundOperator>("operator", service.from("operators")
-            .select("id,tenant_id,status").eq("id", operatorId).eq("tenant_id", tenantId)
-            .abortSignal(deadline).single(), deadline, attempt,
-          value => assertEngineBindingOperator(value, operatorId, tenantId)),
-          observeExecutorBindingRecord<Pick<BoundAccount, "id" | "operator_id">>("account", service.from("exchange_accounts")
-            .select("id,operator_id").eq("id", accountId).eq("operator_id", operatorId)
-            .abortSignal(deadline).single(), deadline, attempt,
-          value => assertEngineBindingAccount(value, operatorId, accountId)),
-          observeExecutorBindingRecord<BoundEngine>("engine", service.from("trading_engines")
-            .select("id,operator_id,exchange_account_id,executor_shard_id")
-            .eq("id", engineId).eq("exchange_account_id", accountId).eq("operator_id", operatorId)
-            .abortSignal(deadline).single(), deadline, attempt,
-          value => assertEngineBindingEngine(value, operatorId, accountId, engineId)),
-        ] as const);
+        const { operator, account, engine, shard } =
+          await observeExecutorBindingRecord<EngineBindingSnapshot>(
+            service.rpc("read_executor_engine_binding", {
+              p_tenant_id: tenantId, p_operator_id: operatorId, p_account_id: accountId, p_engine_id: engineId,
+            }, { get: true }).abortSignal(deadline), deadline, attempt);
         const shardId = assertExecutorEngineBinding(operator, account, engine,
           operatorId, accountId, engineId, tenantId);
-        const shard = await observeExecutorBindingRecord<{ id: string; egress_ipv4: string }>("shard",
-          service.from("executor_shards").select("id,egress_ipv4").eq("id", shardId)
-            .abortSignal(deadline).single(), deadline, attempt);
-        const ip = String(shard.egress_ipv4 ?? "").replace(/\/32$/, "");
-        if (shard.id !== shardId || isIP(ip) !== 4) throw new Error("EXECUTOR_ENGINE_SHARD_DENIED");
+        const ip = String(shard?.egress_ipv4 ?? "").replace(/\/32$/, "");
+        if (shard?.id !== shardId || isIP(ip) !== 4) throw new Error("EXECUTOR_ENGINE_SHARD_DENIED");
         return { shardId, ip };
       });
     })();
