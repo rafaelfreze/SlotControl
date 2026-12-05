@@ -23,6 +23,8 @@ export function createServiceRoleClient(requestTimeoutMs?: number) {
       fetch: requestTimeoutMs ? (input, init) => fetchOperationalData(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(requestTimeoutMs)]) : AbortSignal.timeout(requestTimeoutMs) }) : fetchOperationalData,
       ...(dataSchema === "coinops"
         ? { headers: { "x-coinops-workload-sha256": WORKLOAD_CODE_SHA256,
+          "x-client-info": `coinops-server/${/^[a-f0-9]{40}$/i.test(process.env.VERCEL_GIT_COMMIT_SHA ?? "")
+            ? process.env.VERCEL_GIT_COMMIT_SHA!.toLowerCase() : "unversioned"}`,
           ...(coinOpsServiceTenantId ? { "x-coinops-tenant-id": coinOpsServiceTenantId } : {}) } }
         : {})
     },

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { closeDataIoScope, createDataIoScope, runWithDataIoScope, type DataIoSummary } from "../supabase/data-io-telemetry.ts";
 
 export const OPERATIONAL_JOBS = ["live-execution", "live-monitor", "coinops-watchdog", "coinops-capacity", "coinops-push"] as const;
 export type OperationalJob = typeof OPERATIONAL_JOBS[number];
@@ -11,6 +12,7 @@ export type JobAudit = {
   duration_ms: number; rss_bytes: number; http_status: number;
   outcome: "SUCCEEDED" | "FAILED" | "DEGRADED" | "DISABLED";
   engine_count: number | null; report_counts: Record<string, number>; error_codes: string[];
+  data_io?: DataIoSummary;
 };
 type Dependencies = {
   authorized: (request: Request) => boolean;
@@ -52,8 +54,12 @@ export async function observeOperationalJob(request: Request, job: OperationalJo
   try { started = now(); invocation = (dependencies.uuid ?? randomUUID)(); }
   catch { failure(); return execute(); }
   let response: Response | null = null, executionError: unknown, threw = false;
-  try { response = await execute(); }
+  let dataScope: ReturnType<typeof createDataIoScope> | null = null;
+  try { dataScope = createDataIoScope(); } catch { failure(); }
+  try { response = await (dataScope ? runWithDataIoScope(dataScope, execute) : execute()); }
   catch (error) { executionError = error; threw = true; }
+  let dataIo: DataIoSummary | null = null;
+  try { if (dataScope) dataIo = closeDataIoScope(dataScope); } catch { failure(); }
   try {
     const finished = now(), residentBytes = rss();
     let summary = summarizeJobResponse(null);
@@ -71,7 +77,8 @@ export async function observeOperationalJob(request: Request, job: OperationalJo
       started_at: new Date(started).toISOString(), duration_ms: bounded(finished - started, 900_000),
       rss_bytes: bounded(residentBytes, 64 * 1024 ** 3), http_status: httpStatus,
       outcome: httpStatus >= 400 || threw ? "FAILED" : summary.disabled ? "DISABLED" : summary.degraded ? "DEGRADED" : "SUCCEEDED",
-      engine_count: summary.engine_count, report_counts: summary.report_counts, error_codes: summary.error_codes });
+      engine_count: summary.engine_count, report_counts: summary.report_counts, error_codes: summary.error_codes,
+      ...(dataIo ? { data_io: dataIo } : {}) });
   } catch { failure(); }
   if (threw) throw executionError;
   return response!;

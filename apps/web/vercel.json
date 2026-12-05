@@ -63,14 +63,6 @@
   },
   "crons": [
     {
-      "path": "/api/cron/market-regime",
-      "schedule": "*/5 * * * *"
-    },
-    {
-      "path": "/api/cron/exchange-reconciliation",
-      "schedule": "*/5 * * * *"
-    },
-    {
       "path": "/api/cron/live-execution",
       "schedule": "* * * * *"
     },

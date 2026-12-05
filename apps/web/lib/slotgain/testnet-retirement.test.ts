@@ -48,18 +48,15 @@ test("menu and onboarding offer only REAL; Testnet push probe is unreachable ser
   assert.match(source("app/api/coinops-push/route.ts"), /action === "TESTNET_PROBE"\) \{\s+assertOperationalEnvironment\("TESTNET"\)/);
 });
 
-test("Testnet cron is removed; REAL operational crons remain unchanged", () => {
+test("retired environments have no scheduled work; essential REAL frequencies stay intact", () => {
   const config = JSON.parse(source("vercel.json"));
   assert.deepEqual(config.crons.map((row: { path: string; schedule: string }) => [row.path, row.schedule]), [
-    ["/api/cron/market-regime", "*/5 * * * *"],
-    ["/api/cron/exchange-reconciliation", "*/5 * * * *"],
     ["/api/cron/live-execution", "* * * * *"],
     ["/api/cron/live-monitor", "0 */6 * * *"],
     ["/api/cron/coinops-push", "* * * * *"],
     ["/api/cron/coinops-capacity", "* * * * *"],
     ["/api/cron/coinops-watchdog", "* * * * *"],
-    ["/api/cron/coinops-finops", "17 */6 * * *"],
-    ["/api/cron/coinops-asset-health", "7,37 * * * *"],
+    ["/api/cron/coinops-asset-health", "7 12 * * *"],
   ]);
   const cron = source("lib/execution/testnet-cron-server.ts");
   assert.ok(cron.indexOf("!isTestnetEnabled()") < cron.indexOf("createServiceRoleClient()"));

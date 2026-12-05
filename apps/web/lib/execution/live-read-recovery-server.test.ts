@@ -10,7 +10,7 @@ import { verifiedReadRecoveryAlert, isPermissionStateReadRecovery, assertPermiss
   READ_RECOVERY_DIAGNOSTIC_KEYS, type ReadRecoveryAlert } from "./live-read-recovery.ts";
 import { readLiveExposure } from "./live-exposure-read.ts";
 import { completeLedgerRead } from "./complete-ledger-read.ts";
-import { decodeCompactLedgerOrders } from "./compact-ledger-orders.ts";
+import { decodeCompactLedgerOrdersV3 } from "./compact-ledger-v3.ts";
 import { boundedLedgerRead, observeLedgerRows, observeLedgerRecord, assertPhysicalLedger } from "./live-ledger-read.ts";
 import * as readErrors from "./live-read-error.ts";
 import { liveBnbFeeBalanceCheck } from "./live-bnb-fee-balance.ts";
@@ -290,12 +290,12 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
       isLedgerTlsReadRecovery(alert.code, alert.details) || isLedgerOrderJsonReadRecovery(alert.code, alert.details)
         || isTradeSnapshotRecovery(alert.code, alert.details)));
   const service = { rpc(name: string, input: Record<string, string>, flags: { get: boolean }) {
-    assert.equal(name, "read_live_ledger_snapshot_compact"); assert.equal(flags.get, true);
+    assert.equal(name, "read_live_ledger_snapshot_compact_v3"); assert.equal(flags.get, true);
     assert.deepEqual(input, { p_run_id: run.id, p_tenant_id: scope.tenant_id, p_engine_id: scope.trading_engine_id });
     return { abortSignal: async () => options.ledgerDenied
       ? { data: null, error: { code: "42501" }, status: 403 }
       : { data: { slots, orders: orders.map(row => ({ ...row, config_snapshot_ref: 0 })),
-        accounts, transport_version: 2, order_configs: [null] }, error: null, status: 200 } };
+        accounts, transport_version: 3, order_configs: [[null, null, null]], price_sources: [], priority_assignments: [] }, error: null, status: 200 } };
   }, from(table: string) {
     const filters: Record<string, unknown> = {};
     let mutation: Record<string, unknown> | null = null;
@@ -500,7 +500,7 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
   } };
   let tickerReads = 0;
   const dependencies: Record<string, unknown> = {
-    "./compact-ledger-orders": { decodeCompactLedgerOrders },
+    "./compact-ledger-v3": { decodeCompactLedgerOrdersV3 },
     "./live-order-snapshot-race": { isConfirmedFilledSnapshotRace },
     "./ath-ticker-read": { athTickerReadPath, readAthTickerPrice: async () => {
       calls.push("ath-ticker-read"); tickerReads++;

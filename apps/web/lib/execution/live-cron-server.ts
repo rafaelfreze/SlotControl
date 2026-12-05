@@ -1,5 +1,3 @@
-import { NextRequest, NextResponse } from "next/server";
-
 import { advanceLiveRun, auditLiveRun, resumeLiveRun } from "./robot-v1-live-server";
 import { shardedEngineMap } from "./sharded-engine-map";
 import { mayRecoverReadOutage } from "./live-read-recovery";
@@ -10,25 +8,34 @@ import { liveCronLog } from "./live-cron-log-policy";
 
 const headers = { "cache-control": "no-store" };
 
-export async function handleLiveCron(request: NextRequest, mode: "EXECUTION" | "MONITOR") {
+/** Optional work partition only. Financial exposure, account budgets and every
+ * run's canonical lease remain global/exact in the reconciler. An HTTP caller
+ * cannot select this option: existing routes deliberately pass no partition. */
+export async function handleLiveCron(request: Request, mode: "EXECUTION" | "MONITOR",
+  partition?: { executorShardId: string }) {
   const secret = process.env.CRON_SECRET;
   if (!secret || request.headers.get("authorization") !== `Bearer ${secret}`)
-    return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401, headers });
+    return Response.json({ error: "UNAUTHORIZED" }, { status: 401, headers });
   if (process.env.COINOPS_LIVE_CRON_ENABLED !== "true")
-    return NextResponse.json({ status: "DISABLED", mode }, { headers });
+    return Response.json({ status: "DISABLED", mode }, { headers });
   if (getSupabaseDataSchema() !== "coinops" || !getCoinOpsServiceTenantId())
-    return NextResponse.json({ error: "COINOPS_LIVE_SCHEMA_SCOPE_INVALID" }, { status: 503, headers });
+    return Response.json({ error: "COINOPS_LIVE_SCHEMA_SCOPE_INVALID" }, { status: 503, headers });
+  if (partition && !/^executor-\d{2}$/.test(partition.executorShardId))
+    return Response.json({ error: "COINOPS_LIVE_SHARD_SCOPE_INVALID" }, { status: 503, headers });
   try {
     const service = createServiceRoleClient();
     const operators = await service.from("operators").select("id")
       .eq("tenant_id", getCoinOpsServiceTenantId()).eq("status", "ACTIVE");
     if (operators.error || !operators.data) throw new Error("COINOPS_LIVE_OPERATOR_DISCOVERY_FAILED");
-    if (!operators.data.length) return NextResponse.json({ status: "NO_ACTIVE_OPERATORS", mode }, { headers });
-    const engines = await service.from("trading_engines").select("id,operator_id,exchange_account_id,executor_shard_id")
+    if (!operators.data.length) return Response.json({ status: "NO_ACTIVE_OPERATORS", mode }, { headers });
+    const engineQuery = service.from("trading_engines").select("id,operator_id,exchange_account_id,executor_shard_id")
       .in("operator_id", operators.data.map((operator) => operator.id))
       .eq("environment", "REAL").eq("status", "ACTIVE");
+    const engines = await (partition ? engineQuery.eq("executor_shard_id", partition.executorShardId) : engineQuery);
     if (engines.error || !engines.data) throw new Error("COINOPS_LIVE_ENGINE_DISCOVERY_FAILED");
-    if (!engines.data.length) return NextResponse.json({ status: "NO_ACTIVE_ENGINES", mode }, { headers });
+    if (partition && engines.data.some((engine) => engine.executor_shard_id !== partition.executorShardId))
+      throw new Error("COINOPS_LIVE_SHARD_SCOPE_INVALID");
+    if (!engines.data.length) return Response.json({ status: "NO_ACTIVE_ENGINES", mode }, { headers });
     const engineShards = new Map(engines.data.map((engine) =>
       [`${engine.operator_id}:${engine.exchange_account_id}:${engine.id}`, engine.executor_shard_id as string]));
     const result = await service.from("robot_v1_live_runs")
@@ -93,11 +100,11 @@ export async function handleLiveCron(request: NextRequest, mode: "EXECUTION" | "
       if (failed) console.error(JSON.stringify(log));
       else console.info(JSON.stringify(log));
     }
-    return NextResponse.json(summary, { status: failed ? 503 : 200, headers });
+    return Response.json(summary, { status: failed ? 503 : 200, headers });
   } catch (error) {
     const code = error instanceof Error && /^COINOPS_[A-Z0-9_]+$/.test(error.message)
       ? error.message : "COINOPS_LIVE_CRON_FAILED";
     console.error(JSON.stringify({ event: "COINOPS_LIVE_CRON", mode, status: "FAILED", code }));
-    return NextResponse.json({ error: code, mode }, { status: 503, headers });
+    return Response.json({ error: code, mode }, { status: 503, headers });
   }
 }
