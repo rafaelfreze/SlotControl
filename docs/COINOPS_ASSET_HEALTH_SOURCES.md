@@ -6,9 +6,9 @@ Módulo informativo, read-only em relação ao trading. Implementação: `apps/w
 
 | Grupo | Coleta server-side | TTL da observação válida | Chamadas por rodada |
 |---|---|---|---|
-| FAST | 30 minutos | 2 horas | 10 requisições HTTP públicas: 3 BTC rede, 4 Binance pública, 2 Solana RPC, 1 status Solana |
-| STRUCTURAL | 6 horas | 12 horas | 6 requisições: 2 mineração, 1 vote accounts, 3 DefiLlama |
-| DEVELOPMENT | 24 horas | 48 horas | 6 requisições GitHub: último commit e release de 3 projetos |
+| FAST | Lote diário | 2 horas | 10 requisições HTTP públicas: 3 BTC rede, 4 Binance pública, 2 Solana RPC, 1 status Solana |
+| STRUCTURAL | Lote diário | 12 horas | 6 requisições: 2 mineração, 1 vote accounts, 3 DefiLlama |
+| DEVELOPMENT | Lote diário | 48 horas | 6 requisições GitHub: último commit e release de 3 projetos |
 
 Cada requisição tem timeout de 9 segundos. Fontes independentes são consultadas em paralelo. O timestamp de coleta (`fetchedAt`), observação válida (`observedAt`) e evento medido (`metricAt`) são distintos. Um release antigo consultado agora não é dado stale; sua idade é uma regra de desenvolvimento. O mesmo vale para a última alteração da página de status.
 

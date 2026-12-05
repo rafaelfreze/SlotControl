@@ -26,6 +26,6 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "ACCESS_DENIED" }, { status: 403, headers });
   try {
     await requireAssetHealthAccess(true);
-    return NextResponse.json(await syncAssetHealth(), { headers });
+    return NextResponse.json(await syncAssetHealth("MANUAL"), { headers });
   } catch (error) { return failure(error); }
 }

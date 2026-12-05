@@ -23,6 +23,7 @@ export type LiveExecutorHealth = {
   isolation_contract?: string;
   account_order_budget_protocol?: number;
   order_observation_protocol?: number;
+  order_batch_observation_protocol?: number;
   account_order_budget_enforced?: boolean;
   unsent_recovery_protocol?: number;
   unsent_tp_recovery_protocol?: number;

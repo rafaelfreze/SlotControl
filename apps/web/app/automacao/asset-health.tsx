@@ -1,7 +1,7 @@
 "use client";
 
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import type { AssetHealthAsset, AssetHealthDashboard, AssetHealthHistoryItem, AssetHealthStatus, AssetMetric, BinanceHealthMetric, BinanceHealthStatus, HealthSubject } from "@/lib/coinops-asset-health/types";
+import type { AssetHealthAsset, AssetHealthDashboard, AssetHealthHistoryItem, AssetHealthStatus, AssetMetric, BinanceHealthMetric, BinanceHealthStatus, DailyHealthEvaluation, HealthSubject } from "@/lib/coinops-asset-health/types";
 import { PremiumDrawer, displayTime } from "./premium-primitives";
 import "./asset-health.css";
 
@@ -39,16 +39,21 @@ async function readDashboard(days: Days): Promise<AssetHealthDashboard> {
   return request;
 }
 
-export function displayedAssetHealthStatus(snapshot: Snapshot | undefined, now: number): AssetHealthStatus {
-  if (!snapshot || !Number.isFinite(Date.parse(snapshot.validUntil)) || Date.parse(snapshot.validUntil) <= now) return "INSUFFICIENT_DATA";
-  return snapshot.status;
+function hasCurrentEvidence(snapshot: { evaluatedAt: string; validUntil: string }, now: number) {
+  return Date.parse(snapshot.evaluatedAt) <= now && now < Date.parse(snapshot.validUntil);
 }
 
-export function assetHealthAge(value: string | undefined, now: number): string {
-  if (!value || !Number.isFinite(Date.parse(value))) return "Aguardando leitura";
-  const minutes = Math.max(0, Math.floor((now - Date.parse(value)) / 60_000));
-  return minutes < 1 ? "Atualizado agora" : minutes < 60 ? `Atualizado há ${minutes} min`
-    : minutes < 1_440 ? `Atualizado há ${Math.floor(minutes / 60)} h` : `Atualizado há ${Math.floor(minutes / 1_440)} d`;
+export function displayedAssetHealthStatus(snapshot: Snapshot | undefined, now: number): AssetHealthStatus {
+  return snapshot && hasCurrentEvidence(snapshot, now) ? snapshot.status : "INSUFFICIENT_DATA";
+}
+
+function DailyEvaluation<T extends string>({ evaluation, now, labels }: {
+  evaluation?: DailyHealthEvaluation<T>; now: number; labels?: Record<T, string>;
+}) {
+  if (!evaluation || !(Date.parse(evaluation.evaluatedAt) <= now && now < Date.parse(evaluation.displayUntil)))
+    return <>Aguardando avaliação diária</>;
+  return <>Avaliação diária de <time dateTime={evaluation.evaluatedAt}>{displayTime(evaluation.evaluatedAt)}</time>
+    {labels ? ` · ${labels[evaluation.status]}` : null}</>;
 }
 
 export function assetHealthChanges<T extends { status: string; evaluatedAt: string }>(history: T[]): T[] {
@@ -75,22 +80,39 @@ export function AssetHealthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let mounted = true;
     const load = async () => {
-      if (document.visibilityState === "hidden") return;
+      if (document.visibilityState === "hidden" || window.navigator.onLine === false) return;
       setNow(Date.now());
       try {
         const result = await readDashboard(days);
-        if (mounted) { setDashboard(result); setReadError(false); }
+        if (mounted) { setNow(Date.now()); setDashboard(result); setReadError(false); }
       } catch { if (mounted) setReadError(true); }
       finally { if (mounted) setLoading(false); }
     };
     setLoading(true);
     void load();
-    const refresh = window.setInterval(() => { void load(); }, CACHE_MS);
-    const clock = window.setInterval(() => setNow(Date.now()), 60_000);
-    const onVisible = () => { if (document.visibilityState === "visible") void load(); };
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      setNow(Date.now());
+      void load();
+    };
     document.addEventListener("visibilitychange", onVisible);
-    return () => { mounted = false; window.clearInterval(refresh); window.clearInterval(clock); document.removeEventListener("visibilitychange", onVisible); };
+    window.addEventListener("online", onVisible);
+    return () => {
+      mounted = false;
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("online", onVisible);
+    };
   }, [days]);
+  useEffect(() => {
+    if (!dashboard) return;
+    const nextExpiry = Math.min(...[...Object.values(dashboard.assets), dashboard.binance]
+      .flatMap((snapshot) => [Date.parse(snapshot?.validUntil ?? ""), Date.parse(snapshot?.dailyEvaluation?.displayUntil ?? "")])
+      .filter((at) => at > now));
+    if (!Number.isFinite(nextExpiry)) return;
+    // Re-render at the evidence boundary without issuing a network request.
+    const timer = window.setTimeout(() => setNow(Date.now()), Math.max(0, nextExpiry - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [dashboard, now]);
   const snapshot = selected && selected !== "BINANCE" ? dashboard?.assets[selected] : undefined;
   return <Context.Provider value={{ dashboard, now, loading, open: setSelected }}>{children}
     {selected ? <PremiumDrawer open title={selected === "BINANCE" ? "Saúde da Binance" : `Saúde do Ativo — ${names[selected]}`} onClose={() => setSelected(null)}>
@@ -103,8 +125,7 @@ export function AssetHealthProvider({ children }: { children: ReactNode }) {
 }
 
 export function displayedBinanceHealthStatus(snapshot: AssetHealthDashboard["binance"], now: number): BinanceHealthStatus {
-  if (!snapshot || !Number.isFinite(Date.parse(snapshot.validUntil)) || Date.parse(snapshot.validUntil) <= now) return "INSUFFICIENT_DATA";
-  return snapshot.status;
+  return snapshot && hasCurrentEvidence(snapshot, now) ? snapshot.status : "INSUFFICIENT_DATA";
 }
 
 export function BinanceHealthCard() {
@@ -119,7 +140,7 @@ export function BinanceHealthCard() {
       aria-label={`Saúde da Binance${healthy ? ": SAUDÁVEL." : "."} Ver análise.`}
       aria-haspopup="dialog" title="Abrir Saúde da Binance">
       <span><i aria-hidden="true" /><span><span className="ah-badge-label-full">Saúde da Binance · </span><strong>{healthy ? "SAUDÁVEL" : "VER ANÁLISE"}</strong></span><span className="ah-badge-chevron" aria-hidden="true">›</span></span>
-      <small>{assetHealthAge(snapshot?.evaluatedAt, now)}</small>
+      <small><DailyEvaluation evaluation={snapshot?.dailyEvaluation} now={now} /></small>
     </button>
   </article>;
 }
@@ -132,7 +153,7 @@ export function AssetHealthBadge({ asset }: { asset: AssetHealthAsset }) {
     aria-label={`Saúde do ativo ${names[asset]}${healthy ? ": SAUDÁVEL." : "."} Ver análise.`}
     aria-haspopup="dialog" title="Abrir análise estrutural do ativo">
     <span><i aria-hidden="true" /><span><span className="ah-badge-label-full">Saúde do ativo · </span><strong>{healthy ? "SAUDÁVEL" : "VER ANÁLISE"}</strong></span><span className="ah-badge-chevron" aria-hidden="true">›</span></span>
-    <small>{assetHealthAge(snapshot?.evaluatedAt, now)}</small>
+    <small><DailyEvaluation evaluation={snapshot?.dailyEvaluation} now={now} /></small>
   </button>;
 }
 
@@ -156,29 +177,32 @@ export function AssetHealthDetails({ asset, snapshot, now, loading, readError, d
   setDays: (days: Days) => void; collector?: AssetHealthDashboard["collector"];
 }) {
   const status = displayedAssetHealthStatus(snapshot, now);
-  const stale = Boolean(snapshot && status === "INSUFFICIENT_DATA" && snapshot.status !== "INSUFFICIENT_DATA");
+  const stale = Boolean(snapshot && !hasCurrentEvidence(snapshot, now));
   const changes = assetHealthChanges(snapshot?.history ?? []);
   const risks = asset === "BTC" ? ["Queda persistente de segurança ou atividade de mineração.", "Falhas prolongadas na produção de blocos e vulnerabilidades críticas confirmadas.", "Concentração relevante, abandono de desenvolvimento ou perda estrutural de liquidez."]
     : ["Falhas prolongadas da rede e perda persistente de validadores ou participação de stake.", "Concentração excessiva e regressão na diversidade de clientes.", "Abandono de desenvolvimento, vulnerabilidades críticas ou perda persistente de uso e liquidez."];
   return <div className="ah-details">
     <section className={`ah-status ah-tone-${status.toLowerCase()}`} aria-label="Status atual">
       <small>STATUS ATUAL</small><strong>{!snapshot && loading ? "CARREGANDO" : statusLabels[status]}</strong>
-      <span>{assetHealthAge(snapshot?.evaluatedAt, now)}</span>
+      <span><DailyEvaluation evaluation={snapshot?.dailyEvaluation} now={now} labels={statusLabels} /></span>
       {snapshot && !stale ? <small>Indicadores saudáveis: {snapshot.healthyIndicators}/{snapshot.totalIndicators}</small> : null}
     </section>
     <section className="ah-summary"><h3>Por que está neste status?</h3>
       <p>{!snapshot ? loading ? "Consultando a análise mais recente." : "Ainda não há evidência suficiente disponível para avaliar o ativo. Isso não indica uma falha da rede."
-        : stale ? `A análise anterior (${statusLabels[snapshot.status]}) está fora do prazo de validade. É necessário atualizar os dados antes de confirmar a saúde atual.` : snapshot.summary}</p>
+        : stale ? "As evidências da última avaliação venceram. A saúde atual aguarda nova coleta." : snapshot.summary}</p>
       {readError ? <p className="ah-notice" role="status">Não foi possível atualizar a leitura agora. A última evidência válida permanece visível até seu prazo de validade.</p> : null}
       {snapshot && !stale && snapshot.reasons.some((reason) => reason !== snapshot.summary)
         ? <ul>{snapshot.reasons.filter((reason) => reason !== snapshot.summary).map((reason) => <li key={reason}>{reason}</li>)}</ul> : null}
-      {snapshot?.coverage ? <p className="ah-disclaimer">Cobertura atual: {snapshot.coverage.available}/{snapshot.coverage.expected} indicadores disponíveis.
+      {snapshot?.coverage ? <p className="ah-disclaimer">{stale ? "A cobertura atual aguarda nova coleta." : <>
+        Cobertura atual: {snapshot.coverage.available}/{snapshot.coverage.expected} indicadores disponíveis.
         {snapshot.coverage.missingCategories.length ? ` Áreas sem evidência suficiente: ${snapshot.coverage.missingCategories.map((category) => categoryLabels[category]).join(", ")}.` : ""}
-        {snapshot.coverage.unavailableOptional > 0 ? ` ${snapshot.coverage.unavailableOptional} indicador(es) complementar(es) indisponível(is).` : ""}</p> : null}
+        {snapshot.coverage.unavailableOptional > 0 ? ` ${snapshot.coverage.unavailableOptional} indicador(es) complementar(es) indisponível(is).` : ""}
+      </>}</p> : null}
       <p className="ah-disclaimer">Avaliação informativa da estrutura do ativo. Queda de preço, sozinha, não representa risco estrutural. Este status não envia ordens nem altera seus motores.</p>
     </section>
     {snapshot ? <section className="ah-categories" aria-label="Indicadores por área">{snapshot.categories.map((category) => <article key={category.category}>
-      <header><h3>{categoryLabels[category.category]}</h3><span className={`ah-category-label ah-tone-${stale ? "insufficient_data" : category.status === "RISK" ? "structural_risk" : category.status.toLowerCase()}`}>{stale ? "Dado desatualizado" : categoryStatusLabels[category.status]}</span></header><p>{category.summary}</p>
+      <header><h3>{categoryLabels[category.category]}</h3><span className={`ah-category-label ah-tone-${stale ? "insufficient_data" : category.status === "RISK" ? "structural_risk" : category.status.toLowerCase()}`}>{stale ? "Dado desatualizado" : categoryStatusLabels[category.status]}</span></header>
+      {!stale ? <p>{category.summary}</p> : null}
     </article>)}</section> : null}
     <details className="ah-disclosure"><summary>Riscos acompanhados</summary><p>Estas são condições monitoradas quando há fontes confiáveis; não são previsões.</p><ul>{risks.map((risk) => <li key={risk}>{risk}</li>)}</ul></details>
     <details className="ah-disclosure"><summary>O que pode mudar este status?</summary><h4>O que poderia piorar?</h4><p>Deterioração persistente em várias métricas estruturais, confirmada por fontes independentes. Uma notícia isolada, volatilidade ou falha de API não bastam para risco estrutural.</p><h4>O que faria voltar para saudável?</h4><p>Dados recentes e suficientes mostrando normalização da rede, segurança, desenvolvimento e liquidez, segundo os critérios monitorados. Ausência de dados não confirma recuperação.</p></details>
@@ -217,11 +241,12 @@ export function BinanceHealthDetails({ snapshot, now, loading, readError, days, 
   setDays: (days: Days) => void; collector?: AssetHealthDashboard["collector"];
 }) {
   const status = displayedBinanceHealthStatus(snapshot, now);
-  const stale = Boolean(snapshot && status === "INSUFFICIENT_DATA" && snapshot.status !== "INSUFFICIENT_DATA");
+  const stale = Boolean(snapshot && !hasCurrentEvidence(snapshot, now));
   const changes = assetHealthChanges(snapshot?.history ?? []);
   return <div className="ah-details">
     <section className={`ah-status ah-tone-${status.toLowerCase()}`} aria-label="Status atual"><small>STATUS ATUAL</small>
-      <strong>{!snapshot && loading ? "CARREGANDO" : binanceLabels[status]}</strong><span>{assetHealthAge(snapshot?.evaluatedAt, now)}</span></section>
+      <strong>{!snapshot && loading ? "CARREGANDO" : binanceLabels[status]}</strong>
+      <span><DailyEvaluation evaluation={snapshot?.dailyEvaluation} now={now} labels={binanceLabels} /></span></section>
     <section className="ah-summary"><h3>Por que está neste status?</h3><p>{!snapshot ? "Aguardando a primeira coleta server-side."
       : stale ? "A última avaliação venceu; não é possível confirmar a saúde atual." : snapshot.summary}</p>
       {readError ? <p className="ah-notice" role="status">Não foi possível atualizar a leitura. Evidência anterior só vale até o prazo informado.</p> : null}
@@ -233,12 +258,12 @@ export function BinanceHealthDetails({ snapshot, now, loading, readError, days, 
       const categoryStatus = stale || !metrics.length || metrics.every((metric) => ["SOURCE_UNAVAILABLE", "DATA_STALE"].includes(metric.status))
         ? "DADOS INSUFICIENTES" : warning ? "OBSERVAR" : available.length ? "SAUDÁVEL NO ESCOPO" : "DADOS INSUFICIENTES";
       return <article key={category}><header><h3>{label}</h3><span className="ah-category-label">{categoryStatus}</span></header>
-        <p>{category === "RESERVES" ? "PoR é um retrato pontual divulgado pela Binance; não comprova todos os passivos nem substitui auditoria completa."
+        {!stale ? <p>{category === "RESERVES" ? "PoR é um retrato pontual divulgado pela Binance; não comprova todos os passivos nem substitui auditoria completa."
           : category === "API_COINOPS" ? "Cada executor/IP é avaliado separadamente; falha local não é falha global da Binance."
             : metrics.find((metric) => metric.status === "WARNING" || metric.status === "CRITICAL")?.reason
               ?? metrics.find((metric) => metric.status === "HEALTHY")?.reason
-              ?? "Sem feed estruturado confiável para afirmar o estado atual."}</p>
-        {category === "API_COINOPS" ? metrics.map((metric) => <p key={metric.key}><strong>{metric.label}</strong> · {metricLabels[metric.status]}
+              ?? "Sem feed estruturado confiável para afirmar o estado atual."}</p> : null}
+        {!stale && category === "API_COINOPS" ? metrics.map((metric) => <p key={metric.key}><strong>{metric.label}</strong> · {metricLabels[metric.status]}
           {executorMetricSummary(metric.value) ? ` · ${executorMetricSummary(metric.value)}` : ""}</p>) : null}</article>;
     })}</section>
     <details className="ah-disclosure"><summary>Riscos acompanhados</summary><p>Indisponibilidade prolongada, falha sistêmica, comprometimento de segurança, problemas de custódia, suspensão de saques e fatos regulatórios materiais que afetem a operação. Não são previsões.</p></details>

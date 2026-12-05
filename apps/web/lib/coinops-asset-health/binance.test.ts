@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { collectBinanceMetrics, deriveBinanceHealth, mergeBinanceMetrics, BINANCE_HEALTH_CANNOT_TRADE } from "./binance.ts";
+import { binanceHealthForDisplay, collectBinanceMetrics, deriveBinanceHealth, mergeBinanceMetrics, BINANCE_HEALTH_CANNOT_TRADE } from "./binance.ts";
 import type { BinanceHealthMetric } from "./types.ts";
 
 const now = new Date("2026-09-28T12:00:00Z");
@@ -11,6 +11,20 @@ const metric = (key: string, status: BinanceHealthMetric["status"] = "HEALTHY", 
   fetchedAt: now.toISOString(), metricAt: now.toISOString(), ttlSeconds: 5_400, confidence: "HIGH", ...extra,
 });
 const pair = (status: BinanceHealthMetric["status"]) => [metric("spot_ping", status), metric("spot_time", status)];
+
+test("a repeated assessment never extends the original TTL of its public Binance probes", () => {
+  const originalProbe = "2026-09-28T11:45:00Z";
+  const metrics = [metric("spot_ping", "HEALTHY", { fetchedAt: originalProbe }), metric("spot_time")];
+  const assessment = deriveBinanceHealth({ metrics, now });
+  const fresh = binanceHealthForDisplay(assessment, now);
+  assert.equal(fresh.status, "HEALTHY");
+  assert.equal(fresh.validUntil, "2026-09-28T13:15:00.000Z");
+  const expired = binanceHealthForDisplay(assessment, new Date("2026-09-28T13:15:01Z"));
+  assert.equal(expired.status, "INSUFFICIENT_DATA");
+  assert.equal(expired.evaluatedAt, assessment.evaluatedAt);
+  assert.equal(expired.metrics[0].fetchedAt, originalProbe);
+  assert.equal(expired.metrics[0].status, "DATA_STALE");
+});
 
 test("two recent Spot observations are healthy only in monitored scope; local executor fault stays local", () => {
   const metrics = [...pair("HEALTHY"), metric("executor:02", "WARNING", { category: "API_COINOPS", shardId: "executor-02", value: { errorsLast5m: 3 } })];

@@ -8,6 +8,7 @@ import { athProfileRecoveryProof } from "./ath-profile-read";
 import { readAthTickerPrice, athTickerReadPath } from "./ath-ticker-read";
 import { buildLiveSizing, parseLiveRules, type LiveConfig, type RawLiveSymbol } from "./live-preparation";
 import { readLiveExecutorState, readLiveExecutorOrder, readLiveExecutorTrades, readLiveExecutorOrderObservation,
+  readLiveExecutorOrderBatch, liveOrderBatchScope, type LiveOrderBatch,
   createLiveExecutorOrder, cancelLiveExecutorOrder, proveLiveExecutorUnsentOrder, type LiveOrder,
   type LiveTrade, type LiveExecutorState } from "./live-executor-transport";
 import { loadLiveEngineExecutorStatus } from "./live-executor-health";
@@ -39,7 +40,7 @@ import type { V1Asset } from "./robot-v1";
 import type { ExchangeSymbolInfo } from "./types";
 import { resolveOperatorEngine } from "./operator-context-server";
 import { assertStrategyBuyPrice, assertStrategyTakeProfitPrice } from "./strategy-price-invariant";
-import { unchangedUnfilledResidentOrder } from "./live-reconciliation-shortcut";
+import { unchangedUnfilledResidentOrder, batchResidentOrderCandidate } from "./live-reconciliation-shortcut";
 import { isProvablyUnsentTakeProfit, mayAttestUnsentTakeProfit } from "./live-unsent-tp-recovery";
 import { isConfirmedFilledSnapshotRace } from "./live-order-snapshot-race";
 import { continueLiveAdvance, type LiveAdvanceResult } from "./live-cycle-continuation";
@@ -539,11 +540,32 @@ async function readReconciliationFeeValuation(run: Run, trades: LiveTrade[], con
   return context.quote;
 }
 
+async function observeResidentOrderBatch(run: Run, orders: Order[], state: LiveExecutorState) {
+  // Old executors and large-engine coherent order+fills keep their proven path.
+  if (configuredEngineSlotCount(run.engine ?? run) > 25 || state.order_batch_observation_protocol !== 1) return;
+  const candidates = orders.filter(batchResidentOrderCandidate);
+  if (candidates.length < 2 || candidates.length > 25) return;
+  return readLiveExecutorOrderBatch(run, candidates.map(order => ({
+    clientOrderId: order.client_order_id, orderId: order.exchange_order_id! })));
+}
+
 async function reconcileOrder(service: Service, run: Run, order: Order,
-  feeValuation?: ReconciliationFeeValuation) {
+  feeValuation?: ReconciliationFeeValuation, residentBatch?: LiveOrderBatch) {
   if (feeValuation && feeValuation.scope_key !== reconciliationFeeScope(run))
     throw new Error("COINOPS_LIVE_FEE_VALUATION_SCOPE_MISMATCH");
   if (order.trades_reconciled && LIVE_TERMINAL_ORDER_STATUSES.has(order.status)) return order;
+  if (residentBatch) {
+    if (residentBatch.scope_key !== liveOrderBatchScope(run))
+      throw new Error("COINOPS_LIVE_ORDER_BATCH_SCOPE_MISMATCH");
+    const item = residentBatch.observations.find(item => item.clientOrderId === order.client_order_id
+      && item.orderId === order.exchange_order_id);
+    const age = item ? Date.now() - Date.parse(item.observed_at) : Infinity;
+    // Phase-local and short-lived; changed, missing, expired or partial facts
+    // fall through to fresh canonical queries. Never reuse at create/cancel,
+    // TP/credit or any later decision boundary.
+    if (item?.order && age >= -5_000 && age <= 30_000
+      && unchangedUnfilledResidentOrder(order, item.order, run.symbol)) return order;
+  }
   // Creation/protection callers do not always have the phase-wide context.
   // For large engines they still need only a BNB quote, and no quote at all
   // when an acknowledged NEW TP has no trades. Preserve the legacy25 path.
@@ -2181,12 +2203,13 @@ async function advanceLiveRunOnce(runId: string, source: string): Promise<LiveAd
     assertLiveResidentPrices(run, ledger, reconciliationState);
     const feeValuation = configuredEngineSlotCount(run.engine ?? run) > 25
       ? createReconciliationFeeValuation(run, reconciliationState) : undefined;
+    const residentBatch = await observeResidentOrderBatch(run, ledger.orders, reconciliationState);
     const settledSellsBefore = ledger.orders.filter(order => order.side === "SELL" && order.trades_reconciled
       && LIVE_TERMINAL_ORDER_STATUSES.has(order.status)).length;
     const reconciledSellIds = feeValuation
       ? await reconcileAcknowledgedSellOrders(service, run, ledger.orders, feeValuation) : new Set<string>();
     for (const order of ledger.orders)
-      if (!reconciledSellIds.has(order.id)) await reconcileOrder(service, run, order, feeValuation);
+      if (!reconciledSellIds.has(order.id)) await reconcileOrder(service, run, order, feeValuation, residentBatch);
     const concentratedSettlement = Boolean(feeValuation && ledger.orders.filter(order => order.side === "SELL"
       && order.trades_reconciled && LIVE_TERMINAL_ORDER_STATUSES.has(order.status)).length - settledSellsBefore > 25);
     ledger = await runRows(service, run);

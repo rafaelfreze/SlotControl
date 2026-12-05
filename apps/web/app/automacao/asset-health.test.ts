@@ -16,6 +16,7 @@ const snapshot = {
   summary: "A rede está funcionando normalmente.", reasons: ["Produção de blocos regular"],
   categories: [{ category: "NETWORK", status: "HEALTHY", healthy: 1, total: 1, summary: "Blocos recentes" }],
   metrics: [], sources: [], trigger: "NETWORK_CONFIRMED", evaluatedAt: "2026-09-27T11:45:00Z", validUntil: "2026-09-27T12:45:00Z", history: [],
+  dailyEvaluation: { status: "HEALTHY", evaluatedAt: "2026-09-27T11:45:00Z", displayUntil: "2026-09-28T11:45:00Z" },
   criticalSinceByMetric: {}, coverage: { available: 4, expected: 5, missingCategories: [], unavailableOptional: 1 },
 } as NonNullable<AssetHealthDashboard["assets"]["BTC"]>;
 
@@ -47,7 +48,7 @@ test("each existing quote card has one accessible health trigger without another
   const html = renderToStaticMarkup(element);
   assert.match(html, /aria-haspopup="dialog"/);
   assert.match(html, /Saúde do ativo Bitcoin: SAUDÁVEL/);
-  assert.match(html, /Atualizado há 15 min/);
+  assert.match(html, /Avaliação diária de <time dateTime="2026-09-27T11:45:00Z"/);
   element.props.onClick();
   assert.equal(selected, "BTC");
   assert.equal(integration.match(/<AssetHealthBadge asset=\{model\.asset\}/g)?.length, 1);
@@ -97,6 +98,22 @@ test("drawer does not repeat the summary as the first reason", () => {
   assert.match(html, /Demais indicadores permanecem normais/);
 });
 
+test("the daily assessment retains its dated result separately from expired current evidence", () => {
+  const { AssetHealthDetails } = load();
+  const renderAt = (instant: string) => renderToStaticMarkup(React.createElement(AssetHealthDetails, {
+    asset: "BTC", snapshot, now: Date.parse(instant), loading: false, readError: false, days: 30, setDays: () => undefined,
+  }));
+  const expired = renderAt("2026-09-27T13:00:00Z");
+  assert.match(expired, /<strong>DADOS INSUFICIENTES<\/strong>/);
+  assert.match(expired, /Avaliação diária de <time dateTime="2026-09-27T11:45:00Z"[^>]*>[^<]+<\/time> · SAUDÁVEL/);
+  assert.match(expired, /A cobertura atual aguarda nova coleta/);
+  assert.doesNotMatch(expired, /Cobertura atual: 4\/5|Blocos recentes/);
+  const pastWindow = renderAt("2026-09-28T11:45:00Z");
+  assert.match(pastWindow, /Aguardando avaliação diária/);
+  assert.doesNotMatch(pastWindow, /· SAUDÁVEL/);
+  assert.doesNotMatch(source, /setInterval\(/);
+});
+
 test("drawer labels proxy-only category as OBSERVAR and exposes the evidence class", () => {
   const { AssetHealthDetails } = load();
   const proxySnapshot = { ...snapshot,
@@ -115,7 +132,7 @@ test("drawer labels proxy-only category as OBSERVAR and exposes the evidence cla
 });
 
 test("history shows status transitions, not repeated collector snapshots, in reverse date order", () => {
-  const { assetHealthChanges, assetHealthAge } = load();
+  const { assetHealthChanges } = load();
   const rows = [
     { status: "HEALTHY", evaluatedAt: "2026-09-27T11:00:00Z", reasons: [] },
     { status: "ATTENTION", evaluatedAt: "2026-09-27T10:00:00Z", reasons: [] },
@@ -123,8 +140,6 @@ test("history shows status transitions, not repeated collector snapshots, in rev
     { status: "HEALTHY", evaluatedAt: "2026-09-27T09:00:00Z", reasons: [] },
   ];
   assert.deepEqual(assetHealthChanges(rows).map((row: { evaluatedAt: string }) => row.evaluatedAt), [rows[0].evaluatedAt, rows[1].evaluatedAt, rows[2].evaluatedAt]);
-  assert.equal(assetHealthAge("2026-09-27T10:00:00Z", now), "Atualizado há 2 h");
-  assert.equal(assetHealthAge(undefined, now), "Aguardando leitura");
 });
 
 test("frontend reads only cached internal snapshots and never imports trading or external collectors", () => {

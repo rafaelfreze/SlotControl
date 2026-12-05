@@ -30,6 +30,7 @@ export type LiveExecutorState = ExecutorEngineScope & { symbol: string;
   bnb_brl_price: { symbol: string; price: number; observedAt: string } | null;
   bnb_quote_price?: { symbol: string; price: number; observedAt: string } | null;
   supports_unfilled_buy_cancel?: boolean;
+  order_batch_observation_protocol?: number;
   execution_caps?: { engine: number; account: number; max_order: number };
   open_orders: Array<{ id: string; symbol: string; side: string; status: string;
     executedQuantity: number; originalQuantity?: number; price: number | null; clientOrderId: string | null }>;
@@ -190,6 +191,55 @@ export async function readLiveExecutorOrder(engine: ExecutorEngineScope, clientO
     // Persistent absence still reaches the existing fail-closed ownership gate.
     await new Promise(resolve => setTimeout(resolve, 250 * (confirmation + 1)));
   }
+}
+
+export type LiveOrderBatchObservation = Readonly<{ clientOrderId: string; orderId: string;
+  order: Readonly<LiveOrder> | null; observed_at: string }>;
+export type LiveOrderBatch = Readonly<{ scope_key: string; observations: readonly LiveOrderBatchObservation[] }>;
+export const liveOrderBatchScope = (engine: ExecutorEngineScope & { id?: string }) => JSON.stringify([
+  engine.operator_id, engine.exchange_account_id, engine.trading_engine_id, "REAL", engine.symbol,
+  engine.quote_asset, engine.id ?? null]);
+
+/** One authenticated, GET-equivalent batch. A failed prefix is never returned
+ * or immediately replayed: yield to the normal worker instead of amplifying
+ * Binance pressure by retrying the entire batch. No balance, trade or absence
+ * from this response authorizes a mutation. */
+export async function readLiveExecutorOrderBatch(engine: ExecutorEngineScope,
+  orders: readonly { clientOrderId: string; orderId: string }[], fetcher?: typeof fetch,
+  resolver?: ExecutorEngineResolver): Promise<LiveOrderBatch> {
+  if (orders.length < 1 || orders.length > 25
+    || new Set(orders.map(item => item.clientOrderId)).size !== orders.length
+    || new Set(orders.map(item => item.orderId)).size !== orders.length
+    || orders.some(item => !item.clientOrderId || !/^\d+$/.test(item.orderId)))
+    throw new Error("EXECUTOR_ORDER_BATCH_INVALID");
+  const key = readKey();
+  let result: { order_batch_observation_protocol: number; observations: LiveOrderBatchObservation[] };
+  try {
+    result = await request("/v1/query-orders", { ...executorContext(engine, key, key), orders }, key, fetcher, resolver);
+  } catch (error) {
+    if (error instanceof ExecutorHttpError && error.message === "EXECUTOR_BINANCE_RATE_LIMITED"
+      || retryableObservation(error)) throw observationFailure(error, "/v1/query-orders", 1);
+    throw error;
+  }
+  if (result.order_batch_observation_protocol !== 1 || !Array.isArray(result.observations)
+    || result.observations.length !== orders.length) throw new Error("EXECUTOR_ORDER_BATCH_RESPONSE_INVALID");
+  const observations = result.observations.map((item, index) => {
+    const expected = orders[index], order = item?.order;
+    if (!item || item.clientOrderId !== expected.clientOrderId || item.orderId !== expected.orderId
+      || typeof item.observed_at !== "string" || !Number.isFinite(Date.parse(item.observed_at))
+      || order !== null && (!order || order.clientOrderId !== expected.clientOrderId
+        || order.orderId !== expected.orderId || order.symbol !== engine.symbol
+        || !["BUY", "SELL"].includes(order.side)
+        || !["NEW", "PARTIALLY_FILLED", "FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"].includes(order.status)
+        || ![order.price, order.executedQuantity, order.cumulativeQuoteQuantity].every(n => Number.isFinite(n) && n >= 0)
+        || order.executedQuantity === 0 && order.cumulativeQuoteQuantity !== 0
+        || order.executedQuantity > 0 && order.cumulativeQuoteQuantity <= 0
+        || order.status === "NEW" && order.executedQuantity !== 0
+        || ["FILLED", "PARTIALLY_FILLED"].includes(order.status) && order.executedQuantity <= 0))
+      throw new Error("EXECUTOR_ORDER_BATCH_RESPONSE_INVALID");
+    return Object.freeze({ ...item, order: order === null ? null : Object.freeze({ ...order }) });
+  });
+  return Object.freeze({ scope_key: liveOrderBatchScope(engine), observations: Object.freeze(observations) });
 }
 export async function readLiveExecutorTrades(engine: ExecutorEngineScope, clientOrderId: string,
   orderId: string, fetcher?: typeof fetch, resolver?: ExecutorEngineResolver) {

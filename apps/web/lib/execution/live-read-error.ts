@@ -72,6 +72,7 @@ const OBSERVATION_FAILURES = new Set([
   "EXECUTOR_BINANCE_READ_UNAVAILABLE", "EXECUTOR_ORDER_QUERY_FAILED", "EXECUTOR_TRADES_QUERY_FAILED",
   "EXECUTOR_BINANCE_RESULT_UNKNOWN",
   "EXECUTOR_ORDER_OBSERVATION_INCOMPLETE",
+  "EXECUTOR_ORDER_BATCH_INCOMPLETE",
   // The executor proves a transient GET failure while observing restrictions;
   // it never uses this code for a real permission denial or a dispatched write.
   "EXECUTOR_PRODUCTION_PERMISSION_READ_UNAVAILABLE",

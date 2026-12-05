@@ -25,6 +25,20 @@ function fresh(metric: BinanceHealthMetric, now: Date): BinanceHealthMetric {
     ? { ...metric, status: "DATA_STALE", reason: `${metric.label}: última leitura expirou; não infere risco.` } : metric;
 }
 
+/** The status of the public probes can outlive neither original observation. */
+export function binanceHealthForDisplay(snapshot: BinanceHealthSnapshot, now: Date): BinanceHealthSnapshot {
+  const metrics = snapshot.metrics.map((metric) => fresh(metric, now));
+  const probes = ["spot_ping", "spot_time"].map((key) => metrics.find((metric) => metric.key === key));
+  const validUntil = Math.min(Date.parse(snapshot.validUntil), ...(snapshot.status === "HEALTHY" ? probes.map((probe) =>
+    probe?.status === "HEALTHY" ? Date.parse(probe.fetchedAt) + probe.ttlSeconds * 1_000 : NaN) : []));
+  const evaluatedAt = Date.parse(snapshot.evaluatedAt);
+  const expired = !Number.isFinite(validUntil) || validUntil <= now.getTime()
+    || !Number.isFinite(evaluatedAt) || evaluatedAt > now.getTime();
+  const reason = "Leituras públicas Spot insuficientes ou vencidas. A última avaliação segue disponível pelo horário em que ocorreu.";
+  return { ...snapshot, metrics, validUntil: Number.isFinite(validUntil) ? new Date(validUntil).toISOString() : snapshot.validUntil,
+    ...(expired ? { status: "INSUFFICIENT_DATA", summary: reason, reasons: [reason] } : {}) };
+}
+
 /** Last good observation remains valid only until its original TTL. */
 export function mergeBinanceMetrics(previous: BinanceHealthMetric[], collected: BinanceHealthMetric[], now: Date): BinanceHealthMetric[] {
   const map = new Map(previous.map((metric) => [metric.key, metric]));

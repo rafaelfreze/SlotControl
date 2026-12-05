@@ -1,8 +1,10 @@
 import type { AssetHealthCadence, AssetHealthDashboard } from "./types";
 
-export const COLLECTION_INTERVALS_MS: Record<AssetHealthCadence, number> = {
-  FAST: 30 * 60_000, STRUCTURAL: 6 * 60 * 60_000, DEVELOPMENT: 24 * 60 * 60_000,
-};
+export const DAILY_ASSET_HEALTH_WINDOW_MS = 24 * 60 * 60_000;
+const SCHEDULED_COLLECTION_OFFSET_MS = (12 * 60 + 7) * 60_000; // 12:07 UTC
+const COLLECTION_GROUPS: readonly AssetHealthCadence[] = ["FAST", "STRUCTURAL", "DEVELOPMENT"];
+export type CollectorTrigger = "SCHEDULED" | "MANUAL";
+
 export type CollectorState = {
   last_run_at: string | null; last_success_at: string | null; status: string;
   cadence_completed_at: Partial<Record<AssetHealthCadence, string>>;
@@ -13,22 +15,34 @@ export type CollectorState = {
 export function shouldPersistCollectorObservation(state: CollectorState, status: string, now: Date) {
   const last = Date.parse(state.watchdog_checked_at ?? "");
   return state.watchdog_status !== status || !Number.isFinite(last)
-    || last > now.getTime() || now.getTime() - last >= COLLECTION_INTERVALS_MS.FAST;
+    || last > now.getTime() || now.getTime() - last >= DAILY_ASSET_HEALTH_WINDOW_MS;
 }
-export function dueCadences(state: CollectorState | null, now: Date): AssetHealthCadence[] {
-  return (Object.keys(COLLECTION_INTERVALS_MS) as AssetHealthCadence[]).filter((key) => {
+
+function startOfUtcDay(instant: number) {
+  return Math.floor(instant / DAILY_ASSET_HEALTH_WINDOW_MS) * DAILY_ASSET_HEALTH_WINDOW_MS;
+}
+
+/** An incomplete UTC day is collected as a single batch. ADMIN refresh uses the same lease/cooldown. */
+export function dueCadences(state: Pick<CollectorState, "cadence_completed_at"> | null, now: Date,
+  trigger: CollectorTrigger = "SCHEDULED"): AssetHealthCadence[] {
+  const at = now.getTime();
+  const day = startOfUtcDay(at);
+  const completed = COLLECTION_GROUPS.every((key) => {
     const last = Date.parse(state?.cadence_completed_at?.[key] ?? "");
-    return !Number.isFinite(last) || last > now.getTime() || now.getTime() - last >= COLLECTION_INTERVALS_MS[key] - 60_000;
+    return last >= day && last <= at;
   });
+  return trigger === "MANUAL" || !completed ? [...COLLECTION_GROUPS] : [];
 }
+
 export function collectorStatus(state: CollectorState | null, now: Date): AssetHealthDashboard["collector"] {
   const last = Date.parse(state?.last_success_at ?? "");
   const age = now.getTime() - last;
   return {
-    status: !state?.last_run_at ? "NOT_RUN" : !Number.isFinite(last) || age > 90 * 60_000 || age < -60_000 ? "STALE"
+    status: !state?.last_run_at ? "NOT_RUN" : !Number.isFinite(last) || age >= DAILY_ASSET_HEALTH_WINDOW_MS || age < 0 ? "STALE"
       : state.status === "FAILED" || state.status === "DEGRADED" ? "FAILED" : "HEALTHY",
     lastRunAt: state?.last_success_at ?? null,
-    nextExpectedAt: Number.isFinite(last) ? new Date(last + COLLECTION_INTERVALS_MS.FAST).toISOString() : null,
+    nextExpectedAt: Number.isFinite(last)
+      ? new Date(startOfUtcDay(last) + DAILY_ASSET_HEALTH_WINDOW_MS + SCHEDULED_COLLECTION_OFFSET_MS).toISOString() : null,
   };
 }
 export function historyDays(value: string | null): 30 | 90 | 365 {

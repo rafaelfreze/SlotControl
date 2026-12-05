@@ -69,11 +69,18 @@ export type AssetHealthHistoryItem = {
   reasons: string[];
 };
 
+/** Result as assessed at a point in time. Its display window is not evidence validity. */
+export type DailyHealthEvaluation<T> = { status: T; evaluatedAt: string; displayUntil: string };
+
 export type AssetHealthDashboard = {
   generatedAt: string;
   collector: { status: "HEALTHY" | "STALE" | "FAILED" | "NOT_RUN"; lastRunAt: string | null; nextExpectedAt: string | null };
-  assets: Partial<Record<AssetHealthAsset, AssetHealthSnapshot & { history: AssetHealthHistoryItem[] }>>;
-  binance?: BinanceHealthSnapshot & { history: BinanceHealthHistoryItem[] };
+  assets: Partial<Record<AssetHealthAsset, AssetHealthSnapshot & {
+    history: AssetHealthHistoryItem[]; dailyEvaluation?: DailyHealthEvaluation<AssetHealthStatus>;
+  }>>;
+  binance?: BinanceHealthSnapshot & {
+    history: BinanceHealthHistoryItem[]; dailyEvaluation?: DailyHealthEvaluation<BinanceHealthStatus>;
+  };
 };
 
 export type BinanceHealthStatus = "HEALTHY" | "ATTENTION" | "CRITICAL_RISK" | "INSUFFICIENT_DATA";

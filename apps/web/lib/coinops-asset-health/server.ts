@@ -1,11 +1,11 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
 import { assetHealthService } from "./access";
-import { collectorStatus, dueCadences, type CollectorState } from "./collector-policy";
+import { collectorStatus, dueCadences, type CollectorState, type CollectorTrigger } from "./collector-policy";
 import { deriveAssetHealth, mergeAssetHealthMetrics } from "./rules";
 import { collectAssetHealthMetrics } from "./sources";
-import { snapshotForDisplay } from "./snapshot-view";
-import { collectBinanceMetrics, deriveBinanceHealth, mergeBinanceMetrics } from "./binance";
+import { dailyHealthEvaluation, snapshotForDisplay } from "./snapshot-view";
+import { binanceHealthForDisplay, collectBinanceMetrics, deriveBinanceHealth, mergeBinanceMetrics } from "./binance";
 import type { AssetHealthAsset, AssetHealthDashboard, AssetHealthHistoryItem, AssetHealthSnapshot, BinanceHealthSnapshot } from "./types";
 
 const ASSETS: AssetHealthAsset[] = ["BTC", "SOL"];
@@ -30,7 +30,7 @@ export async function loadAssetHealthDashboard(days: 30 | 90 | 365 = 30): Promis
       const snapshot = row.assessment as BinanceHealthSnapshot;
       const history = (events.data ?? []).filter((event) => event.asset === "BINANCE")
         .map((event) => ({ status: event.status_after, evaluatedAt: event.created_at, reasons: event.reasons }));
-      binance = { ...snapshot, history };
+      binance = { ...binanceHealthForDisplay(snapshot, now), history, dailyEvaluation: dailyHealthEvaluation(snapshot, now) };
       continue;
     }
     const snapshot = row.assessment as AssetHealthSnapshot;
@@ -39,27 +39,35 @@ export async function loadAssetHealthDashboard(days: 30 | 90 | 365 = 30): Promis
     const history: AssetHealthHistoryItem[] = (events.data ?? []).filter((event) => event.asset === snapshot.asset)
       .map((event) => ({ status: event.status_after, evaluatedAt: event.created_at, reasons: event.reasons }));
     assets[snapshot.asset] = { ...refreshed, evaluatedAt: snapshot.evaluatedAt,
-      previousStatus: snapshot.previousStatus, history };
+      previousStatus: snapshot.previousStatus, history, dailyEvaluation: dailyHealthEvaluation(snapshot, now) };
   }
   return { generatedAt: now.toISOString(), collector: collectorStatus(state.data as CollectorState | null, now), assets,
     binance };
 }
 
 /** Single fenced worker; writes exclusively to asset_health_* tables, never trading. */
-export async function syncAssetHealth() {
+export async function syncAssetHealth(trigger: CollectorTrigger = "SCHEDULED") {
   const service = assetHealthService(), token = randomUUID(), started = Date.now();
+  const state = trigger === "SCHEDULED"
+    ? await service.from("asset_health_collector_state").select("cadence_completed_at").eq("id", "default").single()
+    : null;
+  if (state?.error) throw new Error("COINOPS_ASSET_HEALTH_READ_FAILED");
+  const checkpoint = (state?.data ?? null) as Pick<CollectorState, "cadence_completed_at"> | null;
+  const cadences = dueCadences(checkpoint, new Date(), trigger);
+  if (!cadences.length) return { status: "SKIPPED_DAILY_COMPLETE" };
+  // The existing 20-minute claim cooldown also fences a concurrent completion
+  // between this read and claim. This worker's execution is bounded to 120s.
   const claim = await service.rpc("asset_health_claim", { p_token: token });
   if (claim.error) throw new Error("COINOPS_ASSET_HEALTH_CLAIM_FAILED");
   if (claim.data !== true) return { status: "SKIPPED_LOCK_OR_COOLDOWN" };
   try {
-    const [state, current, shards, samples] = await Promise.all([
-      service.from("asset_health_collector_state").select("*").eq("id", "default").single(),
+    const [current, shards, samples] = await Promise.all([
       service.from("asset_health_current").select("asset,assessment"),
       service.from("executor_shards").select("id,enabled"),
       service.from("executor_capacity_samples").select("shard_id,heartbeat_at,weight_observed_at,binance_weight_current,errors_last_5m,reconciliation_age_ms,reconciliation_p95_ms,executor_version"),
     ]);
-    if (state.error || current.error || shards.error || samples.error) throw new Error("COINOPS_ASSET_HEALTH_READ_FAILED");
-    const now = new Date(), cadences = dueCadences(state.data as CollectorState, now);
+    if (current.error || shards.error || samples.error) throw new Error("COINOPS_ASSET_HEALTH_READ_FAILED");
+    const now = new Date();
     const collected = await collectAssetHealthMetrics(cadences, now);
     const evaluated = new Date();
     const snapshots = ASSETS.map((asset) => {

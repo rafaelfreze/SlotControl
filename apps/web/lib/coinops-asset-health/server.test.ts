@@ -28,26 +28,37 @@ function query(data: unknown, error: unknown = null, record?: (method: string, a
   return q;
 }
 const now = new Date("2026-09-27T12:00:00Z");
-const snapshotView = load("./snapshot-view.ts", { "./rules": rules });
-test("cadences split fast30m, structural6h, development24h and stale does not imply structural risk", () => {
-  assert.deepEqual(policy.dueCadences(null, now), ["FAST", "STRUCTURAL", "DEVELOPMENT"]);
+const snapshotView = load("./snapshot-view.ts", { "./rules": rules, "./collector-policy": policy });
+const fullCollection = ["FAST", "STRUCTURAL", "DEVELOPMENT"];
+test("one UTC-day checkpoints all collection groups together without a rolling-clock delay", () => {
+  assert.deepEqual(policy.dueCadences(null, now), fullCollection);
   const state = { status: "HEALTHY", last_run_at: now.toISOString(), last_success_at: now.toISOString(),
     cadence_completed_at: { FAST: "2026-09-27T11:30:00Z", STRUCTURAL: "2026-09-27T08:00:00Z", DEVELOPMENT: "2026-09-27T00:00:00Z" } };
-  assert.deepEqual(policy.dueCadences(state, now), ["FAST"]);
+  assert.deepEqual(policy.dueCadences(state, now), []);
+  assert.deepEqual(policy.dueCadences(state, now, "MANUAL"), fullCollection);
+  assert.deepEqual(policy.dueCadences(state, new Date("2026-09-28T00:00:00Z")), fullCollection);
+  assert.deepEqual(policy.dueCadences({ cadence_completed_at: { ...state.cadence_completed_at, FAST: "2026-09-27T12:01:00Z" } },
+    now), fullCollection);
   assert.equal(policy.collectorStatus(state, now).status, "HEALTHY");
-  assert.equal(policy.collectorStatus({ ...state, last_success_at: "2026-09-27T09:00:00Z" }, now).status, "STALE");
+  assert.equal(policy.collectorStatus(state, now).nextExpectedAt, "2026-09-28T12:07:00.000Z");
+  assert.equal(policy.collectorStatus(state, new Date("2026-09-28T12:00:00Z")).status, "STALE");
   assert.equal(policy.collectorStatus({ ...state, status: "DEGRADED" }, now).status, "FAILED");
   assert.equal(policy.collectorStatus(null, now).status, "NOT_RUN");
   assert.equal(policy.historyDays("100000"), 30);
 });
 
-function worker(options: { claimed?: boolean; finish?: boolean; collectionError?: boolean; readError?: boolean } = {}) {
+function worker(options: { claimed?: boolean; finish?: boolean; collectionError?: boolean; readError?: boolean;
+  dailyComplete?: boolean; snapshots?: unknown[] } = {}) {
   const calls: Array<{ name: string; args?: any }> = [];
   const service = {
     from(table: string) {
       assert.ok(["asset_health_collector_state", "asset_health_current", "asset_health_events", "executor_shards", "executor_capacity_samples"].includes(table), `Forbidden table: ${table}`);
       calls.push({ name: table });
-      return query(table === "asset_health_collector_state" ? { status: "RUNNING", cadence_completed_at: {} } : [], options.readError ? {} : null,
+      const time = new Date().toISOString();
+      const data = table === "asset_health_collector_state" ? { status: "RUNNING",
+        cadence_completed_at: options.dailyComplete ? Object.fromEntries(fullCollection.map((group) => [group, time])) : {} }
+        : table === "asset_health_current" ? options.snapshots ?? [] : [];
+      return query(data, options.readError ? {} : null,
         (method) => assert.equal(method === "update", false, "Page/worker reads cannot directly mutate rows"));
     },
     async rpc(name: string, args: unknown) {
@@ -58,7 +69,7 @@ function worker(options: { claimed?: boolean; finish?: boolean; collectionError?
   };
   const code = load("./server.ts", { "server-only": {}, "./access": { assetHealthService: () => service },
     "./collector-policy": policy, "./rules": rules, "./snapshot-view": snapshotView,
-    "./binance": { collectBinanceMetrics: async () => [], mergeBinanceMetrics: () => [],
+    "./binance": { binanceHealthForDisplay: (snapshot: unknown) => snapshot, collectBinanceMetrics: async () => [], mergeBinanceMetrics: () => [],
       deriveBinanceHealth: ({ now }: { now: Date }) => ({ asset: "BINANCE", status: "INSUFFICIENT_DATA", metrics: [],
         reasons: [], sources: [], trigger: "NO_EVIDENCE", evaluatedAt: now.toISOString(), validUntil: now.toISOString() }) },
     "./sources": { collectAssetHealthMetrics: async (cadences: unknown) => {
@@ -70,23 +81,34 @@ test("worker acquires lease before source requests and atomically persists BTC, 
   const w = worker();
   const result = await w.code.syncAssetHealth();
   assert.equal(result.status, "SYNCED");
-  assert.equal(w.calls[0].name, "asset_health_claim");
+  const claim = w.calls.find((item) => item.name === "asset_health_claim")!;
+  assert.equal(w.calls[1], claim);
   const save = w.calls.find((item) => item.name === "asset_health_finish")!;
   assert.deepEqual(save.args.p_snapshots.map((item: { asset: string }) => item.asset), ["BTC", "SOL", "BINANCE"]);
-  assert.equal(save.args.p_token, w.calls[0].args.p_token);
+  assert.equal(save.args.p_token, claim.args.p_token);
+  assert.deepEqual(Object.keys(save.args.p_cadences), fullCollection);
   assert.equal(save.args.p_snapshots[0].status, "INSUFFICIENT_DATA");
   assert.equal(w.calls.filter((item) => item.name === "collect").length, 1);
 });
 test("duplicate worker/cooldown has no source queries or writes beyond claim", async () => {
   const w = worker({ claimed: false });
   assert.equal((await w.code.syncAssetHealth()).status, "SKIPPED_LOCK_OR_COOLDOWN");
-  assert.deepEqual(w.calls.map((item) => item.name), ["asset_health_claim"]);
+  assert.deepEqual(w.calls.map((item) => item.name), ["asset_health_collector_state", "asset_health_claim"]);
+});
+test("same-day scheduled retry skips all writes and ADMIN refresh still uses the existing claim", async () => {
+  const scheduled = worker({ dailyComplete: true });
+  assert.equal((await scheduled.code.syncAssetHealth()).status, "SKIPPED_DAILY_COMPLETE");
+  assert.deepEqual(scheduled.calls.map((item) => item.name), ["asset_health_collector_state"]);
+  const manual = worker({ dailyComplete: true });
+  assert.equal((await manual.code.syncAssetHealth("MANUAL")).status, "SYNCED");
+  assert.equal(manual.calls[0].name, "asset_health_claim");
+  assert.deepEqual(manual.calls.find((item) => item.name === "collect")?.args, fullCollection);
 });
 test("stale lease cannot report successful finish and fails only its own token", async () => {
   const w = worker({ finish: false });
   await assert.rejects(w.code.syncAssetHealth(), /FINISH_FAILED/);
   assert.equal(w.calls.at(-1)!.name, "asset_health_fail");
-  assert.equal(w.calls.at(-1)!.args.p_token, w.calls[0].args.p_token);
+  assert.equal(w.calls.at(-1)!.args.p_token, w.calls.find((item) => item.name === "asset_health_claim")!.args.p_token);
 });
 test("source crash is sanitized and current snapshots are never overwritten by partial commit", async () => {
   const w = worker({ collectionError: true });
@@ -110,6 +132,10 @@ test("page reads never extend snapshot validity or promote a new structural stat
   assert.equal(expired.validUntil, original.validUntil);
   assert.equal(expired.evaluatedAt, original.evaluatedAt);
   assert.equal(original.status, "ATTENTION");
+  assert.deepEqual(snapshotView.dailyHealthEvaluation(original, new Date("2026-09-27T14:00:00Z")),
+    { status: "ATTENTION", evaluatedAt: original.evaluatedAt, displayUntil: "2026-09-28T12:00:00.000Z" });
+  assert.equal(snapshotView.dailyHealthEvaluation(original, new Date("2026-09-28T12:00:00Z")), undefined);
+  assert.equal(snapshotView.dailyHealthEvaluation(original, new Date("2026-09-27T11:59:59Z")), undefined);
 });
 
 function access(options: { auth?: boolean; role?: string; operator?: boolean; binding?: boolean; account?: boolean; schema?: string } = {}) {
@@ -167,4 +193,8 @@ test("isolated cron requires CRON_SECRET, persists snapshots, never sources from
   assert.match(route, /await requireAssetHealthAccess\(true\)/);
   assert.match(route, /get\("origin"\) !== request.nextUrl.origin/);
   assert.match(route, /historyDays/);
+  assert.match(route, /syncAssetHealth\("MANUAL"\)/);
+  const config = JSON.parse(readFileSync(new URL("../../vercel.json", import.meta.url), "utf8"));
+  assert.deepEqual(config.crons.filter((item: { path: string }) => item.path === "/api/cron/coinops-asset-health"),
+    [{ path: "/api/cron/coinops-asset-health", schedule: "7 12 * * *" }]);
 });

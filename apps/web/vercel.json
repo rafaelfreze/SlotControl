@@ -92,7 +92,7 @@
     },
     {
       "path": "/api/cron/coinops-asset-health",
-      "schedule": "7,37 * * * *"
+      "schedule": "7 12 * * *"
     }
   ]
 }

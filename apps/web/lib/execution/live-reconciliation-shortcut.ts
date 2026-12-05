@@ -11,6 +11,14 @@ type ExchangeOrder = {
   executedQuantity: number; cumulativeQuoteQuantity: number;
 };
 
+/** Admission to the phase-local batch excludes claims, partials and terminal
+ * orders. They must retain their independent canonical observation path. */
+export function batchResidentOrderCandidate(ledger: LedgerOrder): boolean {
+  return ledger.status === "NEW" && ledger.submission_guarded_at !== null
+    && ledger.exchange_order_id !== null && /^\d+$/.test(ledger.exchange_order_id)
+    && Number(ledger.executed_quantity) === 0 && Number(ledger.cumulative_quote) === 0;
+}
+
 /** Only an unchanged, completely unfilled resident order can omit the
  * expensive trade-history/fee sync. Every fill, cancellation, uncertain
  * submission or identity/price mismatch still follows full reconciliation. */
