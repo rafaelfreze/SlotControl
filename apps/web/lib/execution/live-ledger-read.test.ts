@@ -14,6 +14,46 @@ import * as slotTopology from "./engine-slot-topology.ts";
 
 const physical = () => Array.from({ length: 25 }, (_, i) => ({ slot_number: i + 1 }));
 
+test("SDK521 compact snapshot GET retries once; exhaustion preserves numeric evidence without retrying a write", async () => {
+  for (const restored of [true, false]) {
+    let requests = 0;
+    const snapshot = { slots: physical(), orders: [], accounts: [] };
+    const client = createClient("https://offline.invalid", "offline-fixture-not-a-secret", {
+      db: { schema: "coinops" }, auth: { persistSession: false, autoRefreshToken: false },
+      global: { fetch: async (_url, init) => {
+        assert.equal(init?.method, "GET"); assert.equal(init?.body, undefined);
+        return ++requests === 2 && restored ? Response.json(snapshot)
+          : new Response("<html>PRIVATE_ORIGIN_FAILURE</html>", { status: 521 });
+      } },
+    });
+    const read = () => boundedLedgerRead((deadline, attempt) => observeLedgerRecord("run_snapshot",
+      client.rpc("read_live_ledger_snapshot_compact_v4", { p_run_id: "fixture" }, { get: true })
+        .abortSignal(deadline), deadline, attempt, "SNAPSHOT_MISSING"));
+    if (restored) assert.deepEqual(await read(), snapshot);
+    else await assert.rejects(read(), error => {
+      assert.ok(error instanceof readErrors.LiveReadUnavailable);
+      assert.equal(error.httpStatus, 521); assert.equal(error.attempts, 2);
+      assert.equal(error.path, "ledger/run_snapshot");
+      assert.equal(error.providerCode, null);
+      assert.ok(!JSON.stringify(readErrors.liveFailureEvidence(error, "RECONCILE_ORDERS", "LIVE_CRON")).includes("PRIVATE"));
+      return true;
+    });
+    assert.equal(requests, 2);
+  }
+});
+
+test("521 cannot mask permission/schema/auth/provider errors or become a financial retry", async () => {
+  for (const code of ["42501", "42P01", "PGRST301", "PGRST003"]) {
+    let calls = 0;
+    await assert.rejects(boundedLedgerRead((deadline, attempt) => {
+      calls++;
+      return observeLedgerRows("run_snapshot", Promise.resolve({ data: null, error: { code }, status: 521 }), deadline, attempt);
+    }), readErrors.LiveLedgerReadFailed);
+    assert.equal(calls, 1);
+  }
+  assert.equal(readErrors.retryableObservation(new readErrors.ExecutorHttpError("EXECUTOR_HTTP_521", 521)), false);
+});
+
 test("SDK525 GET retries once with a fresh complete snapshot; exhaustion keeps typed evidence", async () => {
   for (const recover of [true, false]) {
     let requests = 0;

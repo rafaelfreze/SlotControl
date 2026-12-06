@@ -78,6 +78,36 @@ test("legacy525 eligibility is exact; permission/schema/unknown reads never inhe
     assert.throws(() => verifiedReadRecoveryAlert("ACTIVE", "run-a", [{ ...alert, details: { ...details, ...patch } }], alert), /INCIDENT_CHANGED/);
 });
 
+test("legacy521 compact snapshot eligibility is exact and CAS binds the original diagnostics", () => {
+  const code = "COINOPS_LIVE_LEDGER_READ_FAILED";
+  const details = { root_code: code, stage: "RECONCILE_ORDERS", read_path: "ledger/run_snapshot", http_status: 521, read_attempts: 1 };
+  const alert = { alert_key: "LIVE_RUN:run-a:CRITICAL", code, first_seen_at: "2026-12-06T02:18:55Z",
+    last_seen_at: "2026-12-06T02:18:56Z", details };
+  assert.equal(mayRecoverReadOutage("ACTIVE", "OK", code, details), true);
+  assert.deepEqual(verifiedReadRecoveryAlert("ACTIVE", "run-a", [alert]), alert);
+  for (const patch of [{ http_status: 525 }, { http_status: 526 }, { http_status: 403 },
+    { provider_code: "42501" }, { provider_code: "PGRST003" }, { provider_code: "" },
+    { read_attempts: 0 }, { read_attempts: 2 }, { read_path: "ledger/slots" },
+    { read_path: "/v1/create-order" }, { stage: "LOAD_LEDGER" }, { stage: "ARM_ENTRY" }, { root_code: "OTHER" }]) {
+    const changed = { ...alert, details: { ...details, ...patch } };
+    assert.equal(mayRecoverReadOutage("ACTIVE", "OK", code, changed.details), false);
+    assert.throws(() => verifiedReadRecoveryAlert("ACTIVE", "run-a", [changed], alert), /INCIDENT_CHANGED/);
+  }
+  assert.equal(mayRecoverReadOutage("PAUSED", "OK", code, details), false);
+  assert.equal(mayRecoverReadOutage("ACTIVE", "RETRY", code, details), false);
+});
+
+test("future521 ATH profile checkpoint retains the same GET-only recovery and rejects provider or certificate faults", () => {
+  const code = "COINOPS_LIVE_LEDGER_READ_STALE";
+  const details = { root_code: "COINOPS_LIVE_LEDGER_READ_UNAVAILABLE", stage: "ATH_TRANSITION",
+    read_path: "ledger/ath_profile", http_status: 521, read_attempts: 2 };
+  const alert = { alert_key: "LIVE_RUN:run-a:CRITICAL", code, last_seen_at: "2026-12-06T02:18:56Z", details };
+  assert.deepEqual(verifiedReadRecoveryAlert("ACTIVE", "run-a", [alert]), alert);
+  for (const patch of [{ provider_code: "42501" }, { provider_code: "PGRST003" }, { http_status: 526 },
+    { stage: "POST_ORDER" }, { read_attempts: 3 }])
+    assert.throws(() => verifiedReadRecoveryAlert("ACTIVE", "run-a", [{ ...alert, details: { ...details, ...patch } }]), /INCIDENT_CHANGED/);
+});
+
 test("recovers only a successfully reconciled active read outage", () => {
   assert.equal(mayRecoverReadOutage("ACTIVE", "OK", "COINOPS_LIVE_RECONCILE_ORDERS_FAILED"), true);
   assert.equal(mayRecoverReadOutage("ACTIVE", "OK", "COINOPS_LIVE_READ_STATE_FAILED"), true);

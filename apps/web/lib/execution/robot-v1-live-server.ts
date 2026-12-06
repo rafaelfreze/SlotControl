@@ -18,7 +18,7 @@ import { verifiedReadRecoveryAlert, operatorRecoveryAlert, isPermissionStateRead
   isAccountBudgetAlertRecovery, isCapitalAuditReadRecovery, isAuditEventRecovery, isResetAuditReplayRecovery,
   isResetMilestoneReadRecovery,
   isMonthlyPriorityAuditReplayRecovery,
-  isLedgerTlsReadRecovery, isLedgerOrderJsonReadRecovery, isAthProfileReadRecovery, isAthTickerReadRecovery, isRateLimitReadRecovery,
+  isLedgerTlsReadRecovery, isLedgerOriginReadRecovery, isLedgerOrderJsonReadRecovery, isAthProfileReadRecovery, isAthTickerReadRecovery, isRateLimitReadRecovery,
   isTradeSnapshotRecovery, isLegacyTradeSnapshotRecovery, legacyTradeSnapshotEntry,
   assertAuditEventRecoveryEvidence, READ_RECOVERY_DIAGNOSTIC_KEYS,
   type ReadRecoveryAlert, type AuditRecoveryEvent } from "./live-read-recovery";
@@ -3299,18 +3299,22 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
       && isAccountBudgetAlertRecovery(recoveryIncident.code, recoveryIncident.details));
     const capitalAuditRecovery = Boolean(recoveryIncident
       && isCapitalAuditReadRecovery(recoveryIncident.code, recoveryIncident.details));
-    const ledgerTlsReadRecovery = Boolean(recoveryIncident
-      && isLedgerTlsReadRecovery(recoveryIncident.code, recoveryIncident.details));
+    const ledgerGatewayReadRecovery = Boolean(recoveryIncident
+      && (isLedgerTlsReadRecovery(recoveryIncident.code, recoveryIncident.details)
+        || isLedgerOriginReadRecovery(recoveryIncident.code, recoveryIncident.details)));
+    const ledgerOriginReadRecovery = recoveryIncident
+      && isLedgerOriginReadRecovery(recoveryIncident.code, recoveryIncident.details);
     const ledgerOrderJsonReadRecovery = source === "VERIFIED_READ_RECOVERY" && recoveryIncident
       && isLedgerOrderJsonReadRecovery(recoveryIncident.code, recoveryIncident.details);
     const tradeSnapshotRecovery = source === "VERIFIED_READ_RECOVERY" && recoveryIncident
       && isTradeSnapshotRecovery(recoveryIncident.code, recoveryIncident.details);
-    if (ledgerOrderJsonReadRecovery) {
+    if (ledgerOrderJsonReadRecovery || ledgerOriginReadRecovery) {
       const reconciled = Date.parse(run.last_reconciled_at!);
       const after = Math.max(Date.parse(recoveryIncident!.first_seen_at ?? ""), Date.parse(recoveryIncident!.last_seen_at));
       if (![reconciled, after].every(Number.isFinite) || reconciled <= after
         || reconciled > Date.now() || Date.now() - reconciled > 150_000)
-        throw new Error("COINOPS_LIVE_LEDGER_ORDER_JSON_RECOVERY_UNPROVEN");
+        throw new Error(ledgerOriginReadRecovery ? "COINOPS_LIVE_LEDGER_ORIGIN_RECOVERY_UNPROVEN"
+          : "COINOPS_LIVE_LEDGER_ORDER_JSON_RECOVERY_UNPROVEN");
     }
     const athProfileRecovery = Boolean(recoveryIncident
       && isAthProfileReadRecovery(recoveryIncident.code, recoveryIncident.details));
@@ -3362,7 +3366,7 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
     const tradeProof = tradeSnapshotRecovery
       ? await proveTradeSnapshotRecovery(service, run, recoveryIncident!, ledger, state) : undefined;
     if (rateLimitRecovery) rateLimitProof = await assertRateLimitReadRecovery(service, run, recoveryIncident!);
-    else if (source === "OPERATOR_CONTROL" || protectionRecovery || budgetAlertRecovery || capitalAuditRecovery || ledgerTlsReadRecovery || ledgerOrderJsonReadRecovery || athProfileRecovery || athTickerRecovery)
+    else if (source === "OPERATOR_CONTROL" || protectionRecovery || budgetAlertRecovery || capitalAuditRecovery || ledgerGatewayReadRecovery || ledgerOrderJsonReadRecovery || athProfileRecovery || athTickerRecovery)
       await assertSettledOperatorRecovery(service, run, ledger);
     const bnbFeeReadRecovery = recoveryIncident?.details?.root_code === "COINOPS_LIVE_BNB_FEE_BALANCE_UNAVAILABLE";
     // Protection agreement does not prove that the BUY-only fee observation
@@ -3409,7 +3413,7 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
     if (rateLimitRecovery) {
       if (await assertRateLimitReadRecovery(service, run, recoveryIncident!) !== rateLimitProof)
         throw Error("COINOPS_LIVE_RATE_LIMIT_RECOVERY_UNPROVEN");
-    } else if (source === "OPERATOR_CONTROL" || protectionRecovery || budgetAlertRecovery || capitalAuditRecovery || auditEventRecovery || ledgerTlsReadRecovery || ledgerOrderJsonReadRecovery || athProfileRecovery || athTickerRecovery)
+    } else if (source === "OPERATOR_CONTROL" || protectionRecovery || budgetAlertRecovery || capitalAuditRecovery || auditEventRecovery || ledgerGatewayReadRecovery || ledgerOrderJsonReadRecovery || athProfileRecovery || athTickerRecovery)
       await assertSettledOperatorRecovery(service, run, ledger);
     if (bnbFeeReadRecovery) liveBnbFeeBalanceCheck(state, run.quote_asset);
     if (recoveryIncident && isPermissionStateReadRecovery(recoveryIncident.code, recoveryIncident.details)) {

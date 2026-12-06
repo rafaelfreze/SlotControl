@@ -204,7 +204,7 @@ export function isAthProfileReadRecovery(code: string | null, details?: ReadReco
       .every(key => details[key as keyof ReadRecoveryDetails] === undefined);
   const status = details.http_status, provider = details.provider_code;
   const transient = (provider === undefined || provider === null)
-    && (status === null || [0, 502, 503, 504, 525].includes(Number(status)))
+    && (status === null || [0, 502, 503, 504, 521, 525].includes(Number(status)))
     || typeof provider === "string" && AUDIT_CONNECTION_CODES.has(provider)
       && ([503, 504].includes(Number(status)) || provider === "57014" && status === 500);
   return code === "COINOPS_LIVE_LEDGER_READ_STALE"
@@ -259,6 +259,16 @@ export function isLedgerTlsReadRecovery(code: string | null, details?: ReadRecov
     && ["LOAD_LEDGER", "RECONCILE_ORDERS"].includes(String(details.stage))
     && Number.isInteger(details.read_attempts) && Number(details.read_attempts) >= 1
     && Number(details.read_attempts) <= 2;
+}
+
+/** Exact pre-fix521 compact snapshot GET. Eligibility never clears an incident:
+ * the canonical resume still proves fresh protection/ownership, twice-settled
+ * decisions and dispatches under lease, and compares the unchanged diagnostics. */
+export function isLedgerOriginReadRecovery(code: string | null, details?: ReadRecoveryDetails | null) {
+  return code === "COINOPS_LIVE_LEDGER_READ_FAILED" && details?.root_code === code
+    && details.http_status === 521 && (details.provider_code === undefined || details.provider_code === null)
+    && details.read_path === "ledger/run_snapshot" && details.stage === "RECONCILE_ORDERS"
+    && details.read_attempts === 1;
 }
 
 /** Order JSON failures require the same settled proof for the captured legacy
@@ -325,7 +335,8 @@ export function legacyTradeSnapshotEntry<T extends TradeSettlementOrder>(inciden
  * reconciliation may use the existing guarded resume path automatically. */
 export function mayRecoverReadOutage(status: string, reconciledStatus: string,
   alertCode: string | null, details?: ReadRecoveryDetails | null): boolean {
-  const provenLedgerRead = isLedgerTlsReadRecovery(alertCode, details) || isLedgerOrderJsonReadRecovery(alertCode, details);
+  const provenLedgerRead = isLedgerTlsReadRecovery(alertCode, details) || isLedgerOriginReadRecovery(alertCode, details)
+    || isLedgerOrderJsonReadRecovery(alertCode, details);
   return status === "ACTIVE" && reconciledStatus === "OK"
     && (!NON_RECOVERABLE_READ_ROOTS.has(String(details?.root_code)) || provenLedgerRead)
     && (details?.root_code !== "COINOPS_LIVE_EVENT_PERSIST_FAILED" || isAuditEventRecovery(alertCode, details))

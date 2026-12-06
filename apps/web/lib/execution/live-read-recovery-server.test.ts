@@ -5,7 +5,7 @@ import * as slotTopology from "./engine-slot-topology.ts";
 import ts from "typescript";
 import { verifiedReadRecoveryAlert, isPermissionStateReadRecovery, assertPermissionReadRecoveryOrders,
   operatorRecoveryAlert, isAccountBudgetAlertRecovery, isCapitalAuditReadRecovery, isAuditEventRecovery, isResetAuditReplayRecovery,
-  isResetMilestoneReadRecovery, isLedgerTlsReadRecovery, isLedgerOrderJsonReadRecovery, isAthProfileReadRecovery, isAthTickerReadRecovery, isRateLimitReadRecovery, isMonthlyPriorityAuditReplayRecovery,
+  isResetMilestoneReadRecovery, isLedgerTlsReadRecovery, isLedgerOriginReadRecovery, isLedgerOrderJsonReadRecovery, isAthProfileReadRecovery, isAthTickerReadRecovery, isRateLimitReadRecovery, isMonthlyPriorityAuditReplayRecovery,
   assertAuditEventRecoveryEvidence, isTradeSnapshotRecovery, isLegacyTradeSnapshotRecovery, legacyTradeSnapshotEntry,
   READ_RECOVERY_DIAGNOSTIC_KEYS, type ReadRecoveryAlert } from "./live-read-recovery.ts";
 import { readLiveExposure } from "./live-exposure-read.ts";
@@ -289,7 +289,7 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
   let monthlyEventReads = 0;
   const settledProof = options.ratePrepared || options.operatorRecovery || options.budgetMetadataRecovery || options.capitalAuditRecovery || options.athRecovery
     || options.auditEventRecovery || options.alerts?.some(group => group.some(alert =>
-      isLedgerTlsReadRecovery(alert.code, alert.details) || isLedgerOrderJsonReadRecovery(alert.code, alert.details)
+      isLedgerTlsReadRecovery(alert.code, alert.details) || isLedgerOriginReadRecovery(alert.code, alert.details) || isLedgerOrderJsonReadRecovery(alert.code, alert.details)
         || isTradeSnapshotRecovery(alert.code, alert.details)));
   const service = { rpc(name: string, input: Record<string, string>, flags: { get: boolean }) {
     assert.equal(name, "read_live_ledger_snapshot_compact_v4"); assert.equal(flags.get, true);
@@ -538,7 +538,7 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
     "node:crypto": { randomUUID: () => "lease" },
     "./live-read-recovery": { verifiedReadRecoveryAlert, isPermissionStateReadRecovery, assertPermissionReadRecoveryOrders,
       operatorRecoveryAlert, isAccountBudgetAlertRecovery, isCapitalAuditReadRecovery, isAuditEventRecovery, isResetAuditReplayRecovery,
-      isResetMilestoneReadRecovery, isLedgerTlsReadRecovery, isLedgerOrderJsonReadRecovery, isAthProfileReadRecovery, isAthTickerReadRecovery, isRateLimitReadRecovery, isMonthlyPriorityAuditReplayRecovery,
+      isResetMilestoneReadRecovery, isLedgerTlsReadRecovery, isLedgerOriginReadRecovery, isLedgerOrderJsonReadRecovery, isAthProfileReadRecovery, isAthTickerReadRecovery, isRateLimitReadRecovery, isMonthlyPriorityAuditReplayRecovery,
       assertAuditEventRecoveryEvidence, isTradeSnapshotRecovery, isLegacyTradeSnapshotRecovery, legacyTradeSnapshotEntry,
       READ_RECOVERY_DIAGNOSTIC_KEYS },
     "../supabase/env": { getSupabaseDataSchema: () => "coinops", getCoinOpsServiceTenantId: () => "tenant" },
@@ -666,6 +666,39 @@ test("legacy525 recovery proves settled decisions twice, complete protection and
     await assert.rejects(blocked.run(), /INCIDENT_CHANGED/);
     assert.equal(blocked.writes.some(w => w.data.kill_switch === false), false);
   }
+});
+
+test("legacy521 recovery preserves a full engine and requires fresh finance, twice-settled decisions and exact CAS", async () => {
+  const seen = new Date(Date.now() - 60_000).toISOString();
+  const incident = { ...known, first_seen_at: seen, last_seen_at: seen,
+    code: "COINOPS_LIVE_LEDGER_READ_FAILED", details: { root_code: "COINOPS_LIVE_LEDGER_READ_FAILED",
+      stage: "RECONCILE_ORDERS", read_path: "ledger/run_snapshot", http_status: 521, read_attempts: 1 } };
+  const safe = fixture({ alerts: [[incident]], fullOpenPermission: true });
+  const before = structuredClone([safe.slots, safe.orders]);
+  assert.equal((await safe.run()).status, "RESUMED");
+  assert.deepEqual([safe.slots, safe.orders], before);
+  assert.equal(safe.calls.filter(call => call === "operator-intent-read").length, 2);
+  assert.equal(safe.calls.filter(call => call === "operator-dispatch-read").length, 2);
+  const clear = safe.writes.find(w => w.table === "robot_v1_live_alerts" && w.data.resolved_at)!;
+  for (const key of ["http_status", "provider_code", "read_attempts", "read_path", "stage"])
+    assert.equal(clear.filters[`details->>${key}`], incident.details[key as keyof typeof incident.details] ?? null);
+  assert.ok(safe.writes.every(w => !["robot_v1_live_orders", "robot_v1_live_slots", "robot_v1_live_slot_accounts"].includes(w.table)));
+  for (const condition of [{ missingTp: true }, { missingSlot: true }, { duplicateSlot: true }, { ledgerDenied: true },
+    { operatorPendingDispatch: true }, { operatorLatePendingDispatch: true }, { operatorUnsettledDecision: true },
+    { operatorLateUnsettledDecision: true }, { operatorProofDenied: true }, { configPending: true }, { healthy: false }]) {
+    const blocked = fixture({ alerts: [[incident]], fullOpenPermission: true, ...condition });
+    await assert.rejects(blocked.run());
+    assert.ok(blocked.writes.every(w => w.data.kill_switch !== false && !w.data.resolved_at));
+  }
+  for (const patch of [{ http_status: 525 }, { provider_code: "42501" }, { read_attempts: 2 }, { read_path: "ledger/orders" }]) {
+    const changed = { ...incident, details: { ...incident.details, ...patch } };
+    const raced = fixture({ alerts: [[incident], [changed]], fullOpenPermission: true });
+    await assert.rejects(raced.run(), /INCIDENT_CHANGED/);
+    assert.ok(raced.writes.every(w => w.data.kill_switch !== false));
+  }
+  const future = new Date(Date.now() + 60_000).toISOString();
+  const stale = fixture({ alerts: [[{ ...incident, first_seen_at: future, last_seen_at: future }]], fullOpenPermission: true });
+  await assert.rejects(stale.run(), /LEDGER_ORIGIN_RECOVERY_UNPROVEN/);
 });
 
 test("order JSON recovery preserves 25 TPs with no BUY when all slots are occupied", async () => {
