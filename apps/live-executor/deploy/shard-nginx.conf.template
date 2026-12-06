@@ -23,6 +23,17 @@ server {
         proxy_connect_timeout 3s;
         proxy_read_timeout 35s;
     }
+    # A serial observation batch may take 20s + one final 8s GET.
+    # Keep the financial routes on their existing 15s deadline.
+    location = /v1/query-orders {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 35s;
+    }
     location / {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
