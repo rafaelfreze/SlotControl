@@ -18,13 +18,22 @@ function location(config, selector) {
   return matches[0][1];
 }
 const milliseconds = block => Number(block.match(/proxy_read_timeout (\d+)s;/)?.[1]) * 1000;
+const routes = [
+  ["/v1/query-orders", 35], ["/v1/query-order", 35], ["/v1/trades", 35],
+  ["/v1/observe-order", 35], ["/v1/health", 35], ["/v1/reconciliation", 35],
+  ["/v1/state", 30], ["/v1/admin/snapshot", 30], ["/v1/admin/order-budget", 25],
+];
 
-test("both shards give only the exact observation batch a 35s proxy deadline", () => {
+test("both shards extend only the exact reviewed observation routes", () => {
   for (const config of [legacy, shard]) {
-    const batch = location(config, "= /v1/query-orders");
-    assert.equal(milliseconds(batch), 35_000);
-    assert.match(batch, /proxy_pass http:\/\/127\.0\.0\.1:8080;/);
-    assert.match(batch, /proxy_connect_timeout 3s;/);
+    for (const [path, seconds] of routes) {
+      const block = location(config, "= " + path);
+      assert.equal(milliseconds(block), seconds * 1000, path);
+      assert.match(block, /proxy_pass http:\/\/127\.0\.0\.1:8080;/);
+      assert.match(block, /proxy_connect_timeout 3s;/);
+    }
+    assert.deepEqual([...config.matchAll(/location = ([^\s{]+) \{/g)].map(m => m[1]).sort(),
+      [...routes.map(([path]) => path), "/v1/admin/credentials"].sort());
     assert.equal(milliseconds(location(config, "/")), 15_000);
     assert.equal(milliseconds(location(config, "= /v1/admin/credentials")), 35_000);
     assert.doesNotMatch(config, /location\s+(?:=\s*)?\/v1\/(?:create-order|cancel-order)/);
@@ -43,6 +52,21 @@ test("batch plus final GET fits the proxy and existing authenticated caller budg
   assert.equal(milliseconds(location(legacy, "= /v1/query-orders")), callerBudget);
 });
 
+test("proxy margins preserve the existing 25s/20s clients and short health/capacity callers", async () => {
+  const number = text => Number(text.replaceAll("_", ""));
+  const caller = await load("../../web/lib/execution/live-executor-transport.ts");
+  const state = number(caller.match(/path === "\/v1\/state" \? ([\d_]+)/)[1]);
+  const admin = number((await load("../../web/lib/execution/operator-executor-admin.ts")).match(/AbortSignal\.timeout\(([\d_]+)\)/)[1]);
+  const budget = number((await load("../../web/lib/execution/account-order-budget-server.ts")).match(/AbortSignal\.timeout\(Math\.min\(([\d_]+)/)[1]);
+  assert.equal(milliseconds(location(legacy, "= /v1/state")), state + 5000);
+  assert.equal(milliseconds(location(legacy, "= /v1/admin/snapshot")), admin + 5000);
+  assert.equal(milliseconds(location(legacy, "= /v1/admin/order-budget")), budget + 5000);
+  for (const path of ["../../web/lib/execution/live-executor-health.ts", "../../web/lib/coinops-capacity/capacity-server.ts"]) {
+    const deadline = number((await load(path)).match(/AbortSignal\.timeout\(([\d_]+)\)/)[1]);
+    assert.ok(deadline < milliseconds(location(legacy, "/")));
+  }
+});
+
 const nginx = process.env.COINOPS_NGINX_TEST_BINARY || "nginx";
 const available = process.platform !== "win32" && spawnSync(nginx, ["-v"]).status === 0;
 const listen = server => new Promise(resolve => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
@@ -56,30 +80,48 @@ async function waitForPort(port, child) {
   assert.fail("isolated nginx did not listen");
 }
 
-test("real isolated nginx: 24.053s read fails on old 15s route and succeeds on exact batch route", { skip: !available, timeout: 45_000 }, async () => {
+test("real isolated nginx: slow reads complete, exact routing and client aborts remain enforced", { skip: !available, timeout: 45_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "coinops-nginx-read-"));
   const upstream = createServer((request, response) => {
     assert.equal(request.headers["x-fixture-signature"], "offline-only");
-    const timer = setTimeout(() => { response.writeHead(200, { "content-type": "application/json" }); response.end('{"observations":[],"fixture":true}'); }, 24_053);
+    const url = new URL(request.url, "http://fixture.invalid");
+    const timer = setTimeout(() => { response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify({ fixture: true, path: url.pathname })); }, Number(url.searchParams.get("delay")));
     response.once("close", () => clearTimeout(timer));
   });
   let child;
   try {
     const upstreamPort = await listen(upstream), baselinePort = await freePort(), fixedPort = await freePort();
     const block = selector => location(legacy, selector).replace("http://127.0.0.1:8080", `http://127.0.0.1:${upstreamPort}`);
-    const config = `pid ${directory}/nginx.pid; error_log ${directory}/error.log; events {} http { access_log off; client_body_temp_path ${directory}/body; proxy_temp_path ${directory}/proxy; server { listen 127.0.0.1:${baselinePort}; location / {${block("/")}\n} } server { listen 127.0.0.1:${fixedPort}; location = /v1/query-orders {${block("= /v1/query-orders")}\n} location / {${block("/")}\n} } }`;
+    const exact = routes.map(([path]) => `location = ${path} {${block("= " + path)}\n}`).join("\n");
+    const config = `pid ${directory}/nginx.pid; error_log ${directory}/error.log; events {} http { access_log off; client_body_temp_path ${directory}/body; proxy_temp_path ${directory}/proxy; server { listen 127.0.0.1:${baselinePort}; location / {${block("/")}\n} } server { listen 127.0.0.1:${fixedPort}; ${exact} location / {${block("/")}\n} } }`;
     const path = join(directory, "nginx.conf"); await writeFile(path, config);
     const syntax = spawnSync(nginx, ["-p", directory, "-c", path, "-t"], { encoding: "utf8" });
     assert.equal(syntax.status, 0, syntax.stderr);
     child = spawn(nginx, ["-p", directory, "-c", path, "-g", "daemon off;"], { stdio: "ignore" });
     await waitForPort(fixedPort, child);
-    const observe = async port => { const started = Date.now(); const response = await fetch(`http://127.0.0.1:${port}/v1/query-orders`, { method: "POST", headers: { "x-fixture-signature": "offline-only" }, signal: AbortSignal.timeout(35_000) }); const body = await response.text(); return { status: response.status, body, elapsed: Date.now() - started }; };
-    const [old, fixed] = await Promise.all([observe(baselinePort), observe(fixedPort)]);
-    assert.equal(old.status, 504);
-    assert.equal(fixed.status, 200); assert.equal(JSON.parse(fixed.body).fixture, true);
-    assert.ok(old.elapsed >= 14_500 && old.elapsed < fixed.elapsed);
-    assert.ok(fixed.elapsed >= 24_000 && fixed.elapsed < 35_000);
-    console.log(JSON.stringify({ fixture_only: true, baseline_status: old.status, baseline_ms: old.elapsed, fixed_status: fixed.status, fixed_ms: fixed.elapsed }));
+    const observe = async (port, path, delay, timeout) => { const started = Date.now(); const response = await fetch(`http://127.0.0.1:${port}${path}?delay=${delay}`, { method: "POST", headers: { "x-fixture-signature": "offline-only" }, signal: AbortSignal.timeout(timeout) }); const body = await response.text(); return { path, status: response.status, body, elapsed: Date.now() - started }; };
+    const cases = [
+      ["/v1/query-order", 16_000, 35_000], ["/v1/trades", 32_000, 35_000],
+      ["/v1/observe-order", 32_000, 35_000], ["/v1/health", 16_000, 35_000],
+      ["/v1/reconciliation", 16_000, 35_000], ["/v1/state", 24_000, 25_000],
+      ["/v1/admin/snapshot", 24_000, 25_000], ["/v1/admin/order-budget", 17_000, 20_000],
+    ];
+    const [old, suffix, fixed] = await Promise.all([
+      observe(baselinePort, "/v1/state", 24_000, 25_000),
+      observe(fixedPort, "/v1/query-order/unreviewed", 16_000, 35_000),
+      Promise.all(cases.map(async ([path, delay, timeout]) => {
+        const result = await observe(fixedPort, path, delay, timeout);
+        assert.equal(result.status, 200, path);
+        assert.deepEqual(JSON.parse(result.body), { fixture: true, path });
+        assert.ok(result.elapsed >= delay - 50 && result.elapsed < timeout);
+        return { path, status: result.status, elapsed: result.elapsed };
+      })),
+      ...[["/v1/state", 26_000, 25_000], ["/v1/admin/snapshot", 26_000, 25_000], ["/v1/admin/order-budget", 21_000, 20_000]]
+        .map(async ([path, delay, timeout]) => { await assert.rejects(observe(fixedPort, path, delay, timeout), error => error.name === "TimeoutError"); }),
+    ]);
+    assert.equal(old.status, 504); assert.equal(suffix.status, 504);
+    assert.ok(old.elapsed >= 14_500 && old.elapsed < 24_000);
+    console.log(JSON.stringify({ fixture_only: true, baseline_status: old.status, baseline_ms: old.elapsed, unreviewed_suffix_status: suffix.status, client_abort_cases: 3, fixed }));
   } finally {
     if (child && child.exitCode === null) { const exited = new Promise(resolve => child.once("exit", resolve)); child.kill("SIGQUIT"); await exited; }
     upstream.closeAllConnections(); await new Promise(resolve => upstream.close(resolve));
