@@ -470,7 +470,7 @@ type PermissionRecoveryResident = { id: string; clientOrderId: string | null; si
  * a full engine must not require an impossible extra entry to recover. */
 export function assertPermissionReadRecoveryOrders(incident: ReadRecoveryAlert,
   orders: PermissionRecoveryOrder[], observed: PermissionRecoveryResident[], prefix: string,
-  topology?: { slotCount: number; openSlotNumbers: number[] },
+  topology?: { slotCount: number; openSlotNumbers: number[]; plannedEmptySlotNumbers?: number[] },
   provenProtection?: { tpClientId: string; neverSent: ReadonlySet<string> }) {
   const first = Date.parse(incident.first_seen_at ?? "");
   const last = Date.parse(incident.last_seen_at);
@@ -488,8 +488,17 @@ export function assertPermissionReadRecoveryOrders(incident: ReadRecoveryAlert,
     && topology.slotCount >= MIN_ENGINE_SLOT_COUNT && topology.slotCount <= MAX_ENGINE_SLOT_COUNT
     && hasCompletePhysicalSlotSet(topology.openSlotNumbers, topology.slotCount)
     && residents.filter(order => order.side === "SELL").length === topology.slotCount;
+  // Zero BUY before planning needs a complete protected OPEN/empty PLANNED grid.
+  // Old settled intents and dispatches are proved separately by the caller.
+  const preEntry = incident.code === "COINOPS_LIVE_ARM_ENTRY_FAILED"
+    && incident.details?.stage === "ARM_ENTRY" && topology
+    && Number.isInteger(topology.slotCount) && topology.slotCount >= MIN_ENGINE_SLOT_COUNT
+    && topology.slotCount <= MAX_ENGINE_SLOT_COUNT
+    && topology.openSlotNumbers.length > 0 && (topology.plannedEmptySlotNumbers?.length ?? 0) > 0
+    && hasCompletePhysicalSlotSet([...topology.openSlotNumbers, ...topology.plannedEmptySlotNumbers!], topology.slotCount)
+    && residents.filter(order => order.side === "SELL").length === topology.openSlotNumbers.length;
   const protectedFill = incident.code === "COINOPS_LIVE_ASSERT_PROTECTION_FAILED" && provenProtection;
-  if (buys !== 1 && !(buys === 0 && (fullyOpen || protectedFill))) return fail();
+  if (buys !== 1 && !(buys === 0 && (fullyOpen || protectedFill || preEntry))) return fail();
   for (const order of orders) {
     const unsent = protectedFill && protectedFill.neverSent.has(order.client_order_id)
       && order.status === "CANCELED" && order.side === "BUY" && order.exchange_order_id === null

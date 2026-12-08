@@ -151,7 +151,7 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
   permissionResidentQuantity?: number; permissionResidentPrice?: number;
   permissionRecentDecision?: boolean; permissionUnsettledDecision?: boolean;
   permissionPendingDispatch?: boolean; permissionProofDenied?: boolean;
-  permissionLateDecision?: boolean; permissionLateDispatch?: boolean;
+  permissionLateDecision?: boolean; permissionLateDispatch?: boolean; permissionLateFill?: boolean;
   permissionSiblingOrder?: boolean; permissionExpectedCutoff?: string;
   protectedFill?: { at: string; tpStatus?: "NEW" | "FILLED"; missingArchive?: boolean; badFill?: boolean;
     staleReconciliation?: boolean; badAck?: boolean; ambiguousArchive?: boolean; extraBuy?: boolean };
@@ -589,7 +589,8 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
         balances: options.unknownBnb ? [] : [{ asset: "BNB", free: options.bnbFree ?? .001 }],
         bnb_quote_price: { symbol: "BNBBRL", price: 6000,
           observedAt: new Date(Date.now() - (options.staleBnb ? 30_001 : 0)).toISOString() },
-        open_orders: options.missingTp ? [] : options.caixetaLayout || options.fullOpenPermission || protectedFill
+        open_orders: options.missingTp || options.permissionLateFill && calls.filter(c => c === "exchange-state").length > 1
+          ? [] : options.caixetaLayout || options.fullOpenPermission || protectedFill
           ? orders.filter(order => protectedFill || options.legacyTradeIncidentAt ? order.status === "NEW" : order.status !== "PREPARED").map(order => ({ id: order.exchange_order_id, side: order.side,
             clientOrderId: order.client_order_id, status: "NEW", price: order.price,
             executedQuantity: 0, originalQuantity: 1 })) : options.permissionRecovery
@@ -1544,4 +1545,50 @@ test("monthly JSONB replay recovers through canonical finance/lease/CAS twice, w
   const lost = fixture({ ...base, casLost: true }); await assert.rejects(lost.run(), /INCIDENT_CHANGED/);
   assert.ok(lost.writes.some(w => w.data.kill_switch === true));
   assert.equal(lost.writes.some(w => w.data.event_type === "LIVE_RESUMED"), false);
+});
+
+
+test("pre-entry permission recovery with 24 TPs and one empty slot proves safety twice without trading", async () => {
+  const incident = { ...known, code: "COINOPS_LIVE_ARM_ENTRY_FAILED",
+    details: { stage: "ARM_ENTRY", root_code: "EXECUTOR_PRODUCTION_PERMISSION_DENIED" } };
+  const scenario = (changes = {}) => {
+    const f = fixture({ alerts: [[incident]], fullOpenPermission: true, ...changes });
+    if (f.slots[24]) {
+      f.slots[24].entry_state = "PLANNED";
+      f.slots[24].position_quantity = 0;
+    }
+    f.orders.pop();
+    return f;
+  };
+  const safe = scenario(), before = structuredClone([safe.orders, safe.slots]);
+  assert.equal((await safe.run()).status, "RESUMED");
+  assert.deepEqual([safe.orders, safe.slots], before);
+  for (const call of ["exchange-state", "permission-intent-read", "permission-dispatch-read"])
+    assert.equal(safe.calls.filter(c => c === call).length, 2);
+  const event = safe.writes.find(w => w.data.event_type === "LIVE_RESUMED");
+  assert.equal((event?.data.details as Record<string, unknown>).recovery_proof, "PERMISSION_PRE_ENTRY_SETTLED_TWICE");
+  assert.ok(safe.writes.filter(w => w.table === "trading_engines").every(w => w.filters.id === "engine-a"));
+  assert.equal(safe.writes.some(w => ["robot_v1_live_orders", "robot_v1_live_slots", "robot_v1_live_slot_accounts",
+    "robot_v1_strategy_decisions", "account_order_budget_reservations"].includes(w.table)), false);
+  for (const change of [{ missingTp: true }, { missingSlot: true }, { duplicateSlot: true }, { healthy: false },
+    { permissionRecentDecision: true }, { permissionUnsettledDecision: true }, { permissionPendingDispatch: true },
+    { permissionProofDenied: true }, { permissionLateDecision: true }, { permissionLateDispatch: true },
+    { permissionLateFill: true },
+    { configPending: true }, { bulkStatus: "PENDING" }, { exposureCap: 5 }, { runStatus: "PAUSED" },
+    { alerts: [[incident], [{ ...incident, last_seen_at: "2026-09-27T00:01:00Z" }]] }]) {
+    const blocked = scenario(change);
+    await assert.rejects(blocked.run());
+    assert.ok(blocked.writes.every(w => w.data.kill_switch !== false && !w.data.resolved_at));
+  }
+  for (const state of ["MISSED", "ARMED", "OPEN"]) {
+    const blocked = scenario(); blocked.slots[24].entry_state = state;
+    await assert.rejects(blocked.run());
+    assert.ok(blocked.writes.every(w => w.data.kill_switch !== false));
+  }
+  const missed = scenario(); Object.assign(missed.slots[24], { missed_at: new Date().toISOString() });
+  await assert.rejects(missed.run());
+  assert.ok(missed.writes.every(w => w.data.kill_switch !== false));
+  const residual = scenario(); residual.slots[24].position_quantity = .0001;
+  await assert.rejects(residual.run());
+  assert.ok(residual.writes.every(w => w.data.kill_switch !== false));
 });

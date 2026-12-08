@@ -89,3 +89,27 @@ e shard, CAS alterado e bloqueio financeiro ambíguo. A validação final exige
 FLEET_PARITY_PASS, saúde/reconciliação real e zero gate indevido.
 Nenhuma migration, credential, estratégia, capital ou ordem artificial é
 necessária. Rollback conserva estado e segue o runbook oficial de shard.
+
+
+## Lacuna pre-entrada sem BUY residente - 08/12/2026
+
+Uma observacao READ_STATE pode falhar em ARM_ENTRY antes de preparar a proxima
+BUY, deixando posicoes protegidas e slots PLANNED vazios. Exigir uma BUY ja
+residente nesse caso impedia a recuperacao deterministica. A negativa original
+nao conserva o motivo upstream: nao atribuir a timeout, revogacao ou rate limit.
+
+Somente ARM_ENTRY_FAILED / ARM_ENTRY / EXECUTOR_PRODUCTION_PERMISSION_DENIED
+admite a nova prova zero-BUY: conjunto fisico completo formado por OPEN
+executaveis com TPs NEW exatos e pelo menos um PLANNED com posicao zero.
+MISSED, ARMED, parcial, slot ausente/duplicado e TP divergente continuam fechados.
+O estagio nao prova ausencia de POST: continuam obrigatorios cutoff de 90s,
+ordens antigas assentadas, decisoes antigas COMPLETED e nenhum dispatch sem ACK.
+Ledger, Binance, TPs e intents sao comprovados duas vezes sob lease antes do CAS;
+a alocacao fisica OPEN/PLANNED deve permanecer igual entre as provas.
+
+A retomada canonica registra LIVE_RESUMED com
+recovery_proof=PERMISSION_PRE_ENTRY_SETTLED_TWICE. Nao envia/cancela ordens,
+nao altera estrategia e nao transforma permission-denied em retryable.
+O coordenador normal retoma o planejamento; o Watchdog confirma o encerramento.
+Publicar web e coordenadores sequencialmente, sem reiniciar o executor nativo
+quando seu grafo nao tiver sido alterado. Nenhuma migration ou secret e exigida.

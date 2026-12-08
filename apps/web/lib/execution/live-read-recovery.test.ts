@@ -682,3 +682,36 @@ test("audit recovery uses the later DB-ingestion/observation time without a perm
     { first_seen_at: "2026-10-31T11:40:00Z" }, { last_seen_at: "2026-10-31T11:40:00Z" },
   ]) assert.throws(() => assertAuditEventRecoveryEvidence({ ...incident, ...times }, run, event, now), /AUDIT_RECOVERY_UNPROVEN/);
 });
+
+
+test("ARM_ENTRY zero BUY needs a complete protected OPEN and empty PLANNED grid", () => {
+  const incident = { alert_key: "LIVE_RUN:run-a:CRITICAL", code: "COINOPS_LIVE_ARM_ENTRY_FAILED",
+    details: { stage: "ARM_ENTRY", root_code: "EXECUTOR_PRODUCTION_PERMISSION_DENIED" },
+    first_seen_at: "2026-12-08T15:00:10Z", last_seen_at: "2026-12-08T15:00:10Z" };
+  for (const slotCount of [25, 50, 100]) {
+    const topology = { slotCount, openSlotNumbers: Array.from({ length: slotCount - 1 }, (_, i) => i + 1),
+      plannedEmptySlotNumbers: [slotCount] };
+    const orders = topology.openSlotNumbers.map(n => ({ status: "NEW", side: "SELL",
+      client_order_id: "owned:tp-" + n, exchange_order_id: "tp-" + n, created_at: "2026-12-07T12:00:00Z",
+      price: 500, requested_quantity: .03, executed_quantity: 0, cumulative_quote: 0, trades_reconciled: false }));
+    const observed = orders.map(o => ({ id: o.exchange_order_id, clientOrderId: o.client_order_id,
+      side: o.side, status: "NEW", price: o.price, executedQuantity: 0, originalQuantity: .03 }));
+    assert.equal(assertPermissionReadRecoveryOrders(incident, orders, observed, "owned:", topology), "2026-12-08T14:58:40.000Z");
+    for (const invalid of [undefined, { ...topology, plannedEmptySlotNumbers: [] },
+      { ...topology, openSlotNumbers: topology.openSlotNumbers.slice(1) },
+      { ...topology, plannedEmptySlotNumbers: [1] }, { ...topology, plannedEmptySlotNumbers: [slotCount + 1] },
+      { ...topology, slotCount: 101 }, { ...topology, openSlotNumbers: [] }])
+      assert.throws(() => assertPermissionReadRecoveryOrders(incident, orders, observed, "owned:", invalid), /RECOVERY_UNPROVEN/);
+    assert.throws(() => assertPermissionReadRecoveryOrders(incident, orders.slice(1), observed.slice(1), "owned:", topology), /RECOVERY_UNPROVEN/);
+    for (const patch of [{ status: "PARTIALLY_FILLED" }, { status: "PREPARED" }, { status: "UNKNOWN" },
+      { executed_quantity: .001 }, { created_at: "2026-12-08T15:00:00Z" }, { exchange_order_id: null }])
+      assert.throws(() => assertPermissionReadRecoveryOrders(incident, [{ ...orders[0], ...patch }, ...orders.slice(1)], observed, "owned:", topology), /RECOVERY_UNPROVEN/);
+    assert.throws(() => assertPermissionReadRecoveryOrders(incident, orders,
+      [{ ...observed[0], price: 501 }, ...observed.slice(1)], "owned:", topology), /RECOVERY_UNPROVEN/);
+    for (const details of [{ ...incident.details, stage: "CREDIT_SLOTS" },
+      { ...incident.details, root_code: "EXECUTOR_BINANCE_RESULT_UNKNOWN" }])
+      assert.throws(() => assertPermissionReadRecoveryOrders({ ...incident, details }, orders, observed, "owned:", topology), /RECOVERY_UNPROVEN/);
+    assert.throws(() => assertPermissionReadRecoveryOrders({ ...incident, code: "COINOPS_LIVE_CREDIT_SLOTS_FAILED",
+      details: { ...incident.details, stage: "CREDIT_SLOTS" } }, orders, observed, "owned:", topology), /RECOVERY_UNPROVEN/);
+  }
+});

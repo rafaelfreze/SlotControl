@@ -3026,7 +3026,9 @@ async function assertSettledPermissionReadRecovery(service: Service, run: Run, i
   const cutoff = assertPermissionReadRecoveryOrders(incident, ledger.orders, state.open_orders,
     liveEngineOrderPrefix(run.engine!), { slotCount: configuredEngineSlotCount(run.engine!),
       openSlotNumbers: ledger.slots.filter(slot => slot.entry_state === "OPEN"
-        && amount(slot.position_quantity) >= state.filters.quantityStep).map(slot => slot.slot_number) }, protection);
+        && amount(slot.position_quantity) >= state.filters.quantityStep).map(slot => slot.slot_number),
+      plannedEmptySlotNumbers: ledger.slots.filter(slot => slot.entry_state === "PLANNED"
+        && !slot.missed_at && slot.position_quantity !== null && amount(slot.position_quantity) === 0).map(slot => slot.slot_number) }, protection);
   const decisions = await service.from("robot_v1_strategy_decisions")
     .select("decision_id,cycle_id,slot_id,operation_sequence,action_type,result,exchange_ack_at")
     .eq("product_id", run.product_id).eq("tenant_id", run.tenant_id).eq("user_id", run.user_id)
@@ -3049,7 +3051,13 @@ async function assertSettledPermissionReadRecovery(service: Service, run: Run, i
   if (!Array.isArray(decisions.data) || !Array.isArray(dispatch.data) || dispatch.data.length
     || (protection ? !proved : decisions.data.length !== 0))
     throw new Error("COINOPS_LIVE_PERMISSION_RECOVERY_UNPROVEN");
-  return protection?.tpClientId;
+  if (protection) return protection.tpClientId;
+  if (incident.code === "COINOPS_LIVE_ARM_ENTRY_FAILED"
+    && !ledger.orders.some(order => order.side === "BUY" && order.status === "NEW")) {
+    // Bind the physical OPEN/PLANNED allocation across both financial proofs.
+    return "PRE_ENTRY_ZERO_BUY:" + ledger.slots.map(slot => slot.slot_number + ":" + slot.entry_state).sort().join(",");
+  }
+  return undefined;
 }
 
 /** Explicit recovery is not approval of an ambiguous dispatch. A complete
@@ -3477,6 +3485,8 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
     await event(service, run, `RESUMED:${new Date().toISOString()}`, "LIVE_RESUMED",
       null, { executor_version: health.health?.version, source,
         recovered_alert_code: recoveryIncident?.code ?? null,
+        ...(permissionProof?.startsWith("PRE_ENTRY_ZERO_BUY:")
+          ? { recovery_proof: "PERMISSION_PRE_ENTRY_SETTLED_TWICE" } : {}),
         ...(tradeSnapshotRecovery ? { recovery_proof: "ORDER_TRADE_SNAPSHOT_SETTLED_TWICE",
           recovered_root_code: recoveryIncident?.details?.root_code ?? null } : {}) });
     const shardId = run.engine?.executor_shard_id;

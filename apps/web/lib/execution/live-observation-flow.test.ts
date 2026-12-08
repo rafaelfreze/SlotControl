@@ -1,3 +1,4 @@
+import * as ledgerDictionaryScope from "./live-ledger-dictionary-scope.ts";
 import test from "node:test";
 import * as slotTopology from "./engine-slot-topology.ts";
 import * as observationRetryBudget from "./live-observation-retry-budget.ts";
@@ -100,6 +101,7 @@ function fixture(error:Error, oldFirstSeen?:string, engineId="engine-a", registr
     return chain;
   }};
   const deps:Record<string,unknown>={
+    "./live-ledger-dictionary-scope": ledgerDictionaryScope,
     "./robot-v1-live-cycle": { LIVE_ACTIVE_ORDER_STATUSES, LIVE_TERMINAL_ORDER_STATUSES },
     "./live-audit-event": liveAudit,
     "./live-reset-recovery": resetMilestone,
