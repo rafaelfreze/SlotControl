@@ -1,3 +1,4 @@
+import { isClosedCycleMetadataRecovery, logicalCycleDecisionStatus } from "./closed-cycle-metadata-recovery";
 import { randomUUID, createHash } from "node:crypto";
 import { LiveReadUnavailable, liveFailureEvidence } from "./live-read-error";
 import { boundedLedgerRead, observeLedgerRows, observeLedgerRecord, assertPhysicalLedger } from "./live-ledger-read";
@@ -1512,6 +1513,16 @@ async function restartClosedCycle(service: Service, run: Run, ledger: Ledger,
   state: LiveExecutorState) {
   if (!ledger.orders.some((item) => item.side === "BUY")
     || ledger.slots.some((item) => amount(item.position_quantity) >= state.filters.quantityStep)) return null;
+  // Reconcile a blocked metadata episode completely before the canonical resume.
+  // Unknown alert reads retain the existing closed BUY gate; they never approve it.
+  if (entryBlocked(run)) {
+    const incident = await service.from("robot_v1_live_alerts").select("code,details")
+      .eq("trading_engine_id", run.trading_engine_id).eq("exchange_account_id", run.exchange_account_id)
+      .eq("operator_id", run.operator_id).eq("tenant_id", run.tenant_id).eq("user_id", run.user_id)
+      .eq("alert_key", "LIVE_RUN:" + run.id + ":CRITICAL").is("resolved_at", null)
+      .limit(1).abortSignal(AbortSignal.timeout(5_000)).maybeSingle();
+    if (incident.error || isClosedCycleMetadataRecovery(incident.data?.code ?? null, incident.data?.details)) return null;
+  }
   const statuses = await monthly(service, run, ledger.slots, ledger.accounts);
   const eligible = statuses.some((item) => item.eligibleForNewEntry);
   if (!eligible) return null;
@@ -1569,9 +1580,19 @@ async function restartClosedCycle(service: Service, run: Run, ledger: Ledger,
   });
   const plan = planStrategyClosedSlot(context(run), candidates, closed.id);
   if (plan.mode !== "GLOBAL_RESET") throw new Error("COINOPS_LIVE_RESET_STRATEGY_MISMATCH");
+  let replayedLogicalMarker = false;
   for (const decision of plan.decisions) {
     await persistStrategyDecision(service, owned(run), "REAL", decision, closed.operation_sequence);
-    await dispatchStrategyDecision(service, owned(run), "REAL", decision.decision_id);
+    const original = await readLogicalCycleDecision(service, run, decision.decision_id);
+    if (logicalCycleDecisionStatus(decision, original, owned(run), closed.operation_sequence) === "PENDING")
+      await dispatchStrategyDecision(service, owned(run), "REAL", decision.decision_id);
+    else replayedLogicalMarker = true;
+  }
+  if (replayedLogicalMarker) {
+    await assertSettledOperatorRecovery(service, run, latest);
+    const confirmed = await readLiveExecutorState(run);
+    if (confirmed.open_orders.some(order => order.clientOrderId?.startsWith(liveEngineOrderPrefix(run.engine!))))
+      throw new Error("COINOPS_LIVE_CYCLE_INTENT_UNPROVEN");
   }
   const resetKey = `RESET:${run.id}:${closed.last_credited_sell_client_order_id ?? closed.id}`;
   const snapshot = { gain_rate: gain, ladder_anchor_price: state.price.price,
@@ -3303,6 +3324,9 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
           throw new Error("COINOPS_MONTHLY_GRID_RECOVERY_UNPROVEN");
       }
     }
+    const cycleMetadataRecovery = source === "VERIFIED_READ_RECOVERY" && recoveryIncident
+      && isClosedCycleMetadataRecovery(recoveryIncident.code, recoveryIncident.details);
+    let cycleMetadataProof: string | undefined;
     const budgetAlertRecovery = Boolean(recoveryIncident
       && isAccountBudgetAlertRecovery(recoveryIncident.code, recoveryIncident.details));
     const capitalAuditRecovery = Boolean(recoveryIncident
@@ -3371,6 +3395,7 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
     }
     const state = await readLiveExecutorState(run);
     await assertAllPositionsProtected(run, ledger, state);
+    if (cycleMetadataRecovery) cycleMetadataProof = await assertClosedCycleMetadataRecovery(service, run, recoveryIncident!, ledger, state);
     const tradeProof = tradeSnapshotRecovery
       ? await proveTradeSnapshotRecovery(service, run, recoveryIncident!, ledger, state) : undefined;
     if (rateLimitRecovery) rateLimitProof = await assertRateLimitReadRecovery(service, run, recoveryIncident!);
@@ -3431,6 +3456,14 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
       if (await assertSettledPermissionReadRecovery(service, run, recoveryIncident, settledLedger, settledState) !== permissionProof)
         throw new Error("COINOPS_LIVE_PERMISSION_RECOVERY_UNPROVEN");
     }
+    if (cycleMetadataRecovery) {
+      const settledLedger = await runRows(service, run), settledState = await readLiveExecutorState(run);
+      await assertAllPositionsProtected(run, settledLedger, settledState);
+      if (await assertClosedCycleMetadataRecovery(service, run, recoveryIncident!, settledLedger, settledState) !== cycleMetadataProof)
+        throw new Error("COINOPS_LIVE_CYCLE_METADATA_RECOVERY_UNPROVEN");
+      await readVerifiedRecoveryIncident(service, run, recoveryIncident);
+      await assertNoPendingStrategyUpdate(service, run);
+    }
     if (tradeSnapshotRecovery) {
       const settledLedger = await runRows(service, run), settledState = await readLiveExecutorState(run);
       await assertAllPositionsProtected(run, settledLedger, settledState);
@@ -3485,6 +3518,7 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
     await event(service, run, `RESUMED:${new Date().toISOString()}`, "LIVE_RESUMED",
       null, { executor_version: health.health?.version, source,
         recovered_alert_code: recoveryIncident?.code ?? null,
+        ...(cycleMetadataRecovery ? { recovery_proof: "CLOSED_CYCLE_METADATA_SETTLED_TWICE" } : {}),
         ...(permissionProof?.startsWith("PRE_ENTRY_ZERO_BUY:")
           ? { recovery_proof: "PERMISSION_PRE_ENTRY_SETTLED_TWICE" } : {}),
         ...(tradeSnapshotRecovery ? { recovery_proof: "ORDER_TRADE_SNAPSHOT_SETTLED_TWICE",
@@ -3597,4 +3631,82 @@ export async function prepareLiveCycle(userId: string, asset: V1Asset, selection
     { symbol: run.symbol, capital_brl: sizing.configuredCapitalBrl, slot_count: slotCount,
       config_version: run.config_version, strategy_version: STRATEGY_VERSION });
   return run.id;
+}
+
+async function readLogicalCycleDecision(service: Service, run: Run, id: string) {
+  let query = service.from("robot_v1_strategy_decisions").select("*");
+  for (const [key, value] of Object.entries(owned(run))) query = query.eq(key, value);
+  const result = await query.eq("environment", "REAL").eq("decision_id", id)
+    .abortSignal(AbortSignal.timeout(5_000)).single();
+  if (result.error || !result.data) throw new Error("COINOPS_LIVE_CYCLE_INTENT_UNPROVEN");
+  return result.data as Record<string, unknown>;
+}
+
+/** Only the settled first-cycle metadata episode qualifies. No order mutation. */
+async function assertClosedCycleMetadataRecovery(service: Service, run: Run,
+  incident: ReadRecoveryAlert, ledger: Ledger, state: LiveExecutorState) {
+  const fail = (): never => { throw new Error("COINOPS_LIVE_CYCLE_METADATA_RECOVERY_UNPROVEN"); };
+  const seen = Math.max(Date.parse(incident.first_seen_at ?? ""), Date.parse(incident.last_seen_at));
+  const reconciled = Date.parse(run.last_reconciled_at ?? "");
+  const prefix = liveEngineOrderPrefix(run.engine!);
+  if (!isClosedCycleMetadataRecovery(incident.code, incident.details) || run.status !== "ACTIVE"
+    || run.previous_run_id || !Number.isFinite(seen) || !Number.isFinite(reconciled)
+    || reconciled <= seen || reconciled > Date.now() || Date.now() - reconciled > 150_000
+    || ledger.slots.length !== configuredEngineSlotCount(run.engine!)
+    || new Set(ledger.slots.map(slot => slot.slot_number)).size !== ledger.slots.length
+    || ledger.slots.some(slot => !Number.isSafeInteger(slot.slot_number) || slot.slot_number < 1 || slot.slot_number > ledger.slots.length)
+    || ledger.slots.some(slot => !["PLANNED", "CLOSED"].includes(slot.entry_state)
+      || amount(slot.position_quantity) !== 0 || slot.missed_at)
+    || ledger.slots.filter(slot => slot.entry_state === "CLOSED").length !== 1
+    || state.open_orders.some(order => order.clientOrderId?.startsWith(prefix))) return fail();
+  const initial = ledger.orders.filter(order => order.side === "BUY" && order.purpose === "INITIAL" && order.status === "FILLED");
+  const sells = ledger.orders.filter(order => order.side === "SELL" && order.purpose === "TP" && order.status === "FILLED");
+  const canceled = ledger.orders.filter(order => order.side === "BUY" && order.purpose === "ENTRY" && order.status === "CANCELED"
+    && amount(order.executed_quantity) === 0 && amount(order.cumulative_quote) === 0);
+  const closed = ledger.slots.find(slot => slot.entry_state === "CLOSED")!;
+  if (ledger.orders.length !== 3 || initial.length !== 1 || sells.length !== 1 || canceled.length !== 1
+    || closed.last_credited_sell_client_order_id !== sells[0].client_order_id
+    || sells[0].slot_id !== initial[0].slot_id || sells[0].operation_sequence !== initial[0].operation_sequence
+    || sells[0].slot_id !== closed.id || sells[0].operation_sequence !== closed.operation_sequence
+    || ledger.orders.some(order => !order.trades_reconciled || !order.exchange_order_id
+      || !order.client_order_id.startsWith(prefix) || !Number.isFinite(Date.parse(order.created_at))
+      || Date.parse(order.created_at) >= seen)) return fail();
+  await assertSettledOperatorRecovery(service, run, ledger);
+  const successors = await service.from("robot_v1_live_runs").select("id")
+    .eq("trading_engine_id", run.trading_engine_id).eq("previous_run_id", run.id)
+    .limit(2).abortSignal(AbortSignal.timeout(5_000));
+  if (successors.error || !Array.isArray(successors.data) || successors.data.length) return fail();
+  const statuses = await monthly(service, run, ledger.slots, ledger.accounts);
+  const candidates = ledger.slots.map(slot => {
+    const rank = statuses.find(item => item.physicalSlotNumber === slot.slot_number)!;
+    return candidate(slot, ledger.accounts.find(account => account.slot_number === slot.slot_number)!,
+      rank.operationalRank, rank.monthlyTargetReached, rank.eligibleForNewEntry);
+  });
+  const plan = planStrategyClosedSlot(context(run), candidates, closed.id);
+  if (plan.mode !== "GLOBAL_RESET" || plan.decisions.length !== 2) return fail();
+  let pendingQuery = service.from("robot_v1_strategy_decisions").select("*");
+  for (const [key, value] of Object.entries(owned(run))) pendingQuery = pendingQuery.eq(key, value);
+  const pending = await pendingQuery.eq("environment", "REAL")
+    .or("result.neq.COMPLETED,result.is.null").limit(3).abortSignal(AbortSignal.timeout(5_000));
+  if (pending.error || !Array.isArray(pending.data) || pending.data.length !== 2) return fail();
+  const facts = [];
+  for (const decision of plan.decisions) {
+    const original = pending.data.find(row => row.decision_id === decision.decision_id);
+    if (!original || logicalCycleDecisionStatus(decision, original, owned(run), closed.operation_sequence) !== "DISPATCHED"
+      || Date.parse(String(original.dispatched_at)) > seen) return fail();
+    facts.push([decision.decision_id, original.created_at, original.dispatched_at]);
+  }
+  await renewLease(service, run);
+  for (const order of ledger.orders) {
+    const { order: current } = await readLiveExecutorOrder(run, order.client_order_id, order.exchange_order_id);
+    if (!current || current.orderId !== order.exchange_order_id || current.clientOrderId !== order.client_order_id
+      || current.side !== order.side || current.status !== order.status
+      || !Number.isFinite(current.executedQuantity) || !Number.isFinite(current.cumulativeQuoteQuantity)
+      || Math.abs(current.executedQuantity - amount(order.executed_quantity)) > 1e-12
+      || Math.abs(current.cumulativeQuoteQuantity - amount(order.cumulative_quote)) > 1e-8
+      || order.purpose !== "INITIAL" && current.price !== amount(order.price)) return fail();
+  }
+  return createHash("sha256").update(JSON.stringify([facts.sort(),
+    ledger.orders.map(order => [order.client_order_id, order.status, order.executed_quantity, order.cumulative_quote]).sort(),
+    ledger.slots.map(slot => [slot.slot_number, slot.entry_state]).sort()])).digest("hex");
 }

@@ -1,3 +1,4 @@
+import * as closedCycleMetadata from "./closed-cycle-metadata-recovery.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -502,6 +503,7 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
   } };
   let tickerReads = 0;
   const dependencies: Record<string, unknown> = {
+    "./closed-cycle-metadata-recovery": closedCycleMetadata,
     "../coinops-watchdog/watchdog-recovery-audit": { recordVerifiedReadRecovery: async (_service: unknown, identity: unknown) => {
       assert.ok(writes.some(write => write.data.event_type === "LIVE_RESUMED"));
       assert.ok(!writes.some(write => write.table === "robot_v1_live_runs" && write.data.lease_owner === null));

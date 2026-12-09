@@ -1,3 +1,4 @@
+import { isClosedCycleMetadataRecovery } from "./closed-cycle-metadata-recovery.ts";
 import { ATH_TICKER_TRANSIENT_ROOTS, transientAthTickerProvider, validAthTickerSymbol } from "./ath-ticker-read.ts";
 import { MIN_ENGINE_SLOT_COUNT, MAX_ENGINE_SLOT_COUNT, hasCompletePhysicalSlotSet } from "./engine-slot-topology.ts";
 
@@ -347,6 +348,7 @@ export function mayRecoverReadOutage(status: string, reconciledStatus: string,
     && (!(String(details?.read_path).startsWith("market/ath_ticker/")
       || String(details?.root_code).startsWith("COINOPS_LIVE_ATH_PRICE_")) || isAthTickerReadRecovery(alertCode, details))
     && (provenLedgerRead
+      || isClosedCycleMetadataRecovery(alertCode, details)
       || isTradeSnapshotRecovery(alertCode, details)
       || isAthTickerReadRecovery(alertCode, details)
       || isRateLimitReadRecovery(alertCode, details)

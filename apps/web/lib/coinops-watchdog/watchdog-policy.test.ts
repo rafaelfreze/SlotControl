@@ -286,3 +286,14 @@ test("same-account same-symbol active sibling on another shard remains unaffecte
   assert.equal(evaluateFastRun(a).intentionalPause, true);
   assert.deepEqual(evaluateFastRun(b), { state: "HEALTHY", code: null, recoverable: false });
 });
+
+
+test("closed-cycle proof refusal preserves its exact root without hiding another financial error", () => {
+  const root = { trading_engine_id: run.trading_engine_id, exchange_account_id: run.exchange_account_id,
+    alert_key: "LIVE_RUN:" + run.id + ":CRITICAL", code: "COINOPS_STRATEGY_DECISION_UPDATE_FAILED", severity: "CRITICAL", resolved_at: null,
+    details: { run_id: run.id, stage: "RESTART_CYCLE", root_code: "COINOPS_STRATEGY_DECISION_UPDATE_FAILED" } };
+  for (const last_error of ["COINOPS_LIVE_CYCLE_METADATA_RECOVERY_UNPROVEN", "COINOPS_LIVE_CYCLE_INTENT_UNPROVEN"])
+    assert.equal(check({ run: { ...run, last_error }, alerts: [root] }).code, root.code);
+  assert.equal(check({run:{...run,last_error:"COINOPS_LIVE_SUBMISSION_OUTCOME_UNKNOWN"},alerts:[root]}).code,
+    "COINOPS_LIVE_SUBMISSION_OUTCOME_UNKNOWN");
+});

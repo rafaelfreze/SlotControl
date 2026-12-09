@@ -1,3 +1,4 @@
+import * as closedCycleMetadata from "./closed-cycle-metadata-recovery.ts";
 import * as ledgerDictionaryScope from "./live-ledger-dictionary-scope.ts";
 import test from "node:test";
 import * as slotTopology from "./engine-slot-topology.ts";
@@ -101,6 +102,7 @@ function fixture(error:Error, oldFirstSeen?:string, engineId="engine-a", registr
     return chain;
   }};
   const deps:Record<string,unknown>={
+    "./closed-cycle-metadata-recovery": closedCycleMetadata,
     "./live-ledger-dictionary-scope": ledgerDictionaryScope,
     "./robot-v1-live-cycle": { LIVE_ACTIVE_ORDER_STATUSES, LIVE_TERMINAL_ORDER_STATUSES },
     "./live-audit-event": liveAudit,
