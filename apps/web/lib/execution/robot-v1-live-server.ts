@@ -1,3 +1,4 @@
+import { isCapturedMonthlyReadRecovery, assertCapturedMonthlyReadScope, monthlyReadRecoveryProof } from "./monthly-read-recovery";
 import { isClosedCycleMetadataRecovery, logicalCycleDecisionStatus } from "./closed-cycle-metadata-recovery";
 import { randomUUID, createHash } from "node:crypto";
 import { LiveReadUnavailable, liveFailureEvidence } from "./live-read-error";
@@ -3282,6 +3283,67 @@ async function assertResetAuditReplayRecovery(service: Service, run: Run, incide
     || previousCreated > completed || completed > created) return fail();
 }
 
+/** One captured GET failure;409 remains hard and never inherits mutation retry.
+ * Each proof reads the canonical monthly dependency through the current client.
+ * No financial row, exchange order or strategy parameter is modified here. */
+async function proveCapturedMonthlyReadRecovery(service: Service, run: Run, incident: ReadRecoveryAlert,
+  ledger: Ledger, state: LiveExecutorState) {
+  const fail = (): never => { throw new Error("COINOPS_LIVE_MONTHLY_READ_RECOVERY_UNPROVEN"); };
+  assertCapturedMonthlyReadScope(run, incident);
+  await renewLease(service, run);
+  const snapshot = await service.from("robot_v1_live_runs").select("*")
+    .eq("id", run.id).eq("tenant_id", run.tenant_id).eq("operator_id", run.operator_id)
+    .eq("exchange_account_id", run.exchange_account_id).eq("trading_engine_id", run.trading_engine_id)
+    .eq("lease_owner", run.lease_owner).abortSignal(AbortSignal.timeout(5_000)).single();
+  if (snapshot.error || !snapshot.data || snapshot.data.lease_owner !== run.lease_owner
+    || snapshot.data.last_error !== null) return fail();
+  const freshRun = { ...snapshot.data, engine: run.engine } as Run;
+  assertCapturedMonthlyReadScope(freshRun, incident);
+  assertLiveResidentPrices(freshRun, ledger, state);
+  const observed = Date.parse(state.observed_at);
+  if (!Number.isFinite(observed) || observed > Date.now() + 1_000 || Date.now() - observed > 30_000
+    || state.symbol !== run.symbol || ledger.orders.some(order => order.status === "PARTIALLY_FILLED")) return fail();
+  await assertAllPositionsProtected(run, ledger, state);
+  await assertSettledOperatorRecovery(service, run, ledger);
+  const native = state.open_orders.filter(order => order.clientOrderId?.startsWith(liveEngineOrderPrefix(run.engine!)));
+  const resident = ledger.orders.filter(order => LIVE_ACTIVE_ORDER_STATUSES.has(order.status));
+  if (native.length !== resident.length) return fail();
+  for (const order of resident) {
+    const matches = native.filter(item => item.clientOrderId === order.client_order_id);
+    if (matches.length !== 1) return fail();
+    const own = matches[0];
+    if (own.id !== order.exchange_order_id || own.symbol !== run.symbol || own.side !== order.side
+      || own.status !== "NEW" || order.status !== "NEW" || own.executedQuantity !== 0 || Number(order.executed_quantity) !== 0
+      || ![own.originalQuantity, own.price, Number(order.requested_quantity), Number(order.price)].every(value => Number.isFinite(value) && Number(value) > 0)
+      || own.originalQuantity !== Number(order.requested_quantity) || own.price !== Number(order.price)) return fail();
+  }
+  const statuses = await monthly(service, freshRun, ledger.slots, ledger.accounts);
+  const monthlyProof = monthlyReadRecoveryProof(freshRun, incident, statuses);
+  if (monthlyReadRecoveryProof(run, incident, statuses) !== monthlyProof) return fail();
+  const prep = await scopedPreparation(service, run.user_id, run.asset, { environment: "REAL", ...run });
+  const globalCap = await quoteCap(service, run), deployed = await exposure(service, run);
+  const limit = Number(prep.max_total_exposure_brl);
+  if (![globalCap, limit, deployed[run.asset], deployed.global].every(Number.isFinite)
+    || globalCap <= 0 || limit <= 0 || deployed[run.asset] > limit + 1e-8 || deployed.global > globalCap + 1e-8) return fail();
+  for (const account of ledger.accounts) {
+    const values = [account.contribution_brl, account.market_pnl_brl, account.manual_gain_brl,
+      account.fees_brl, account.dust_cost_brl, account.balance_brl].map(Number);
+    if (!values.every(Number.isFinite) || Math.abs(values[0] + values[1] + values[2]
+      - values[3] - values[4] - values[5]) > 1e-8) return fail();
+  }
+  const fields = <T extends object>(rows: T[], keys: readonly string[], identity: string) => rows.map(row =>
+    Object.fromEntries(keys.map(key => [key, (row as Record<string, unknown>)[key]])))
+    .sort((a, b) => String(a[identity]).localeCompare(String(b[identity])));
+  const proof = createHash("sha256").update(JSON.stringify({ monthlyProof, globalCap, limit,
+    native: fields(native, ["id", "clientOrderId", "symbol", "side", "status", "price", "originalQuantity", "executedQuantity"], "id"),
+    slots: fields(ledger.slots, ["id", "slot_number", "operation_sequence", "entry_state", "position_quantity", "target_buy_price"], "id"),
+    accounts: fields(ledger.accounts, ["slot_number", "gain_count", "balance_brl", "contribution_brl", "market_pnl_brl", "manual_gain_brl", "fees_brl", "dust_cost_brl"], "slot_number"),
+    orders: fields(ledger.orders, ["id", "slot_id", "operation_sequence", "client_order_id", "exchange_order_id", "status", "side", "purpose", "price", "requested_quantity", "executed_quantity", "cumulative_quote", "trades_reconciled"], "id"),
+  })).digest("hex");
+  await renewLease(service, run);
+  return proof;
+}
+
 async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
   source: "OPERATOR_CONTROL" | "VERIFIED_READ_RECOVERY" | "VERIFIED_GRID_RECOVERY" | "VERIFIED_TP_FILTER_RECOVERY" = "OPERATOR_CONTROL") {
   assertScope();
@@ -3327,6 +3389,9 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
     const cycleMetadataRecovery = source === "VERIFIED_READ_RECOVERY" && recoveryIncident
       && isClosedCycleMetadataRecovery(recoveryIncident.code, recoveryIncident.details);
     let cycleMetadataProof: string | undefined;
+    const capturedMonthlyRecovery = source === "VERIFIED_READ_RECOVERY" && recoveryIncident
+      && isCapturedMonthlyReadRecovery(recoveryIncident.code, recoveryIncident.details);
+    let capturedMonthlyProof: string | undefined;
     const budgetAlertRecovery = Boolean(recoveryIncident
       && isAccountBudgetAlertRecovery(recoveryIncident.code, recoveryIncident.details));
     const capitalAuditRecovery = Boolean(recoveryIncident
@@ -3396,6 +3461,7 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
     const state = await readLiveExecutorState(run);
     await assertAllPositionsProtected(run, ledger, state);
     if (cycleMetadataRecovery) cycleMetadataProof = await assertClosedCycleMetadataRecovery(service, run, recoveryIncident!, ledger, state);
+    if (capturedMonthlyRecovery) capturedMonthlyProof = await proveCapturedMonthlyReadRecovery(service, run, recoveryIncident!, ledger, state);
     const tradeProof = tradeSnapshotRecovery
       ? await proveTradeSnapshotRecovery(service, run, recoveryIncident!, ledger, state) : undefined;
     if (rateLimitRecovery) rateLimitProof = await assertRateLimitReadRecovery(service, run, recoveryIncident!);
@@ -3464,6 +3530,13 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
       await readVerifiedRecoveryIncident(service, run, recoveryIncident);
       await assertNoPendingStrategyUpdate(service, run);
     }
+    if (capturedMonthlyRecovery) {
+      const settledLedger = await runRows(service, run), settledState = await readLiveExecutorState(run);
+      if (await proveCapturedMonthlyReadRecovery(service, run, recoveryIncident!, settledLedger, settledState) !== capturedMonthlyProof)
+        throw new Error("COINOPS_LIVE_MONTHLY_READ_RECOVERY_UNPROVEN");
+      await readVerifiedRecoveryIncident(service, run, recoveryIncident);
+      await assertNoPendingStrategyUpdate(service, run);
+    }
     if (tradeSnapshotRecovery) {
       const settledLedger = await runRows(service, run), settledState = await readLiveExecutorState(run);
       await assertAllPositionsProtected(run, settledLedger, settledState);
@@ -3511,6 +3584,7 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
           ? alertUpdate.is(`details->>${key}`, null)
           : alertUpdate.eq(`details->>${key}`, recoveryIncident.details[key]);
     }
+    if (capturedMonthlyRecovery) alertUpdate = alertUpdate.eq("details->>source", "ENGINE");
     const alert = await alertUpdate.select("id");
     if (alert.error) throw new Error("COINOPS_LIVE_RESUME_ALERT_UPDATE_FAILED");
     if (recoveryIncident && alert.data?.length !== 1)
@@ -3519,6 +3593,7 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
       null, { executor_version: health.health?.version, source,
         recovered_alert_code: recoveryIncident?.code ?? null,
         ...(cycleMetadataRecovery ? { recovery_proof: "CLOSED_CYCLE_METADATA_SETTLED_TWICE" } : {}),
+        ...(capturedMonthlyRecovery ? { recovery_proof: "CAPTURED_MONTHLY_READ_SETTLED_TWICE" } : {}),
         ...(permissionProof?.startsWith("PRE_ENTRY_ZERO_BUY:")
           ? { recovery_proof: "PERMISSION_PRE_ENTRY_SETTLED_TWICE" } : {}),
         ...(tradeSnapshotRecovery ? { recovery_proof: "ORDER_TRADE_SNAPSHOT_SETTLED_TWICE",

@@ -1,3 +1,4 @@
+import * as capturedMonthly from "./monthly-read-recovery.ts";
 import * as closedCycleMetadata from "./closed-cycle-metadata-recovery.ts";
 import * as ledgerDictionaryScope from "./live-ledger-dictionary-scope.ts";
 import test from "node:test";
@@ -102,6 +103,7 @@ function fixture(error:Error, oldFirstSeen?:string, engineId="engine-a", registr
     return chain;
   }};
   const deps:Record<string,unknown>={
+    "./monthly-read-recovery": capturedMonthly,
     "./closed-cycle-metadata-recovery": closedCycleMetadata,
     "./live-ledger-dictionary-scope": ledgerDictionaryScope,
     "./robot-v1-live-cycle": { LIVE_ACTIVE_ORDER_STATUSES, LIVE_TERMINAL_ORDER_STATUSES },

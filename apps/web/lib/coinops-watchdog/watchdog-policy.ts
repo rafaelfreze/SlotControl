@@ -1,3 +1,4 @@
+import { isCapturedMonthlyReadRecovery } from "../execution/monthly-read-recovery.ts";
 import { isClosedCycleMetadataRecovery } from "../execution/closed-cycle-metadata-recovery.ts";
 import { liveClientOrderId, liveEngineOrderPrefix, LIVE_TERMINAL_ORDER_STATUSES } from "../execution/robot-v1-live-cycle.ts";
 import { configuredEngineSlotCount, hasCompletePhysicalSlotSet } from "../execution/engine-slot-topology.ts";
@@ -199,6 +200,10 @@ export function evaluateFastRun(input: { run: FastRun; engine: FastEngine | null
   if (["COINOPS_LIVE_CYCLE_METADATA_RECOVERY_UNPROVEN", "COINOPS_LIVE_CYCLE_INTENT_UNPROVEN"].includes(run.last_error ?? "")
     && criticals.length === 1 && critical?.alert_key === "LIVE_RUN:" + run.id + ":CRITICAL"
     && isClosedCycleMetadataRecovery(critical.code, critical.details as ReadRecoveryDetails | null))
+    return { state: "BLOCKED", code: critical.code, recoverable: false };
+  if (run.last_error === "COINOPS_LIVE_MONTHLY_READ_RECOVERY_UNPROVEN" && criticals.length === 1
+    && critical?.alert_key === "LIVE_RUN:" + run.id + ":CRITICAL"
+    && isCapturedMonthlyReadRecovery(critical.code, critical.details as ReadRecoveryDetails | null))
     return { state: "BLOCKED", code: critical.code, recoverable: false };
   if (run.last_error)
     return { state: "BLOCKED", code: /^COINOPS_[A-Z0-9_]+$/.test(run.last_error)

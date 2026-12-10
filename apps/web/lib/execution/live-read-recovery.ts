@@ -1,3 +1,4 @@
+import { isCapturedMonthlyReadRecovery } from "./monthly-read-recovery.ts";
 import { isClosedCycleMetadataRecovery } from "./closed-cycle-metadata-recovery.ts";
 import { ATH_TICKER_TRANSIENT_ROOTS, transientAthTickerProvider, validAthTickerSymbol } from "./ath-ticker-read.ts";
 import { MIN_ENGINE_SLOT_COUNT, MAX_ENGINE_SLOT_COUNT, hasCompletePhysicalSlotSet } from "./engine-slot-topology.ts";
@@ -336,7 +337,8 @@ export function legacyTradeSnapshotEntry<T extends TradeSettlementOrder>(inciden
  * reconciliation may use the existing guarded resume path automatically. */
 export function mayRecoverReadOutage(status: string, reconciledStatus: string,
   alertCode: string | null, details?: ReadRecoveryDetails | null): boolean {
-  const provenLedgerRead = isLedgerTlsReadRecovery(alertCode, details) || isLedgerOriginReadRecovery(alertCode, details)
+  const provenLedgerRead = isCapturedMonthlyReadRecovery(alertCode, details)
+    || isLedgerTlsReadRecovery(alertCode, details) || isLedgerOriginReadRecovery(alertCode, details)
     || isLedgerOrderJsonReadRecovery(alertCode, details);
   return status === "ACTIVE" && reconciledStatus === "OK"
     && (!NON_RECOVERABLE_READ_ROOTS.has(String(details?.root_code)) || provenLedgerRead)

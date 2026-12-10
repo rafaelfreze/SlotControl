@@ -1,3 +1,4 @@
+import * as capturedMonthly from "./monthly-read-recovery.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -100,6 +101,7 @@ function fixture() {
     return { order: observed.get(client) ?? null };
   };
   const deps: Row = {
+    "./monthly-read-recovery": capturedMonthly,
     "node:crypto": awaitlessCrypto(), "./closed-cycle-metadata-recovery": metadata,
     "./strategy-engine": strategy, "./engine-slot-topology": topology, "./robot-v1-live-cycle": cycle,
     "./ath-ladder": { planAthLadder }, "./monthly-slot-policy": { ENTRY_PRIORITY_POLICY, monthlyPeriodKey },

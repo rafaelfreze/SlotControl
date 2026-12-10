@@ -297,3 +297,15 @@ test("closed-cycle proof refusal preserves its exact root without hiding another
   assert.equal(check({run:{...run,last_error:"COINOPS_LIVE_SUBMISSION_OUTCOME_UNKNOWN"},alerts:[root]}).code,
     "COINOPS_LIVE_SUBMISSION_OUTCOME_UNKNOWN");
 });
+
+test("captured monthly read proof refusal preserves root and exposes independent financial faults", () => {
+  const root: FastAlert = { trading_engine_id: run.trading_engine_id, exchange_account_id: run.exchange_account_id,
+    alert_key: `LIVE_RUN:${run.id}:CRITICAL`, code: "COINOPS_LIVE_LEDGER_READ_FAILED", severity: "CRITICAL",
+    details: { source: "ENGINE", stage: "ATH_TRANSITION", root_code: "COINOPS_LIVE_LEDGER_READ_FAILED",
+      read_path: "ledger/monthly_gains", http_status: 409, read_attempts: 1 } };
+  assert.equal(check({run:{...run,last_error:"COINOPS_LIVE_MONTHLY_READ_RECOVERY_UNPROVEN"},alerts:[root]}).code,root.code);
+  assert.equal(check({run:{...run,last_error:"COINOPS_LIVE_OPEN_WITHOUT_RESIDENT_TP"},alerts:[root]}).code,
+    "COINOPS_LIVE_OPEN_WITHOUT_RESIDENT_TP");
+  assert.equal(check({run:{...run,last_error:"COINOPS_LIVE_MONTHLY_READ_RECOVERY_UNPROVEN"},alerts:[{...root,
+    details:{...(root.details as object),provider_code:"23505"}}]}).code,"COINOPS_LIVE_MONTHLY_READ_RECOVERY_UNPROVEN");
+});
