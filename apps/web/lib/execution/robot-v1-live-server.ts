@@ -3074,10 +3074,14 @@ async function assertSettledPermissionReadRecovery(service: Service, run: Run, i
     || (protection ? !proved : decisions.data.length !== 0))
     throw new Error("COINOPS_LIVE_PERMISSION_RECOVERY_UNPROVEN");
   if (protection) return protection.tpClientId;
-  if (incident.code === "COINOPS_LIVE_ARM_ENTRY_FAILED"
-    && !ledger.orders.some(order => order.side === "BUY" && order.status === "NEW")) {
-    // Bind the physical OPEN/PLANNED allocation across both financial proofs.
-    return "PRE_ENTRY_ZERO_BUY:" + ledger.slots.map(slot => slot.slot_number + ":" + slot.entry_state).sort().join(",");
+  if ((incident.code === "COINOPS_LIVE_ARM_ENTRY_FAILED"
+    || incident.code === "COINOPS_LIVE_ASSERT_PROTECTION_FAILED")
+    && !ledger.orders.some(order => order.side === "BUY" && order.status === "NEW")
+    && ledger.slots.some(slot => slot.entry_state === "PLANNED")) {
+    // The pure proof already requires complete protected OPEN/empty PLANNED slots.
+    // Bind that physical allocation across both financial proofs before the CAS.
+    const kind = incident.code === "COINOPS_LIVE_ARM_ENTRY_FAILED" ? "PRE_ENTRY" : "PROTECTED_IDLE";
+    return kind + "_ZERO_BUY:" + ledger.slots.map(slot => slot.slot_number + ":" + slot.entry_state).sort().join(",");
   }
   return undefined;
 }
@@ -3596,6 +3600,8 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
         ...(capturedMonthlyRecovery ? { recovery_proof: "CAPTURED_MONTHLY_READ_SETTLED_TWICE" } : {}),
         ...(permissionProof?.startsWith("PRE_ENTRY_ZERO_BUY:")
           ? { recovery_proof: "PERMISSION_PRE_ENTRY_SETTLED_TWICE" } : {}),
+        ...(permissionProof?.startsWith("PROTECTED_IDLE_ZERO_BUY:")
+          ? { recovery_proof: "PERMISSION_PROTECTED_IDLE_SETTLED_TWICE" } : {}),
         ...(tradeSnapshotRecovery ? { recovery_proof: "ORDER_TRADE_SNAPSHOT_SETTLED_TWICE",
           recovered_root_code: recoveryIncident?.details?.root_code ?? null } : {}) });
     const shardId = run.engine?.executor_shard_id;

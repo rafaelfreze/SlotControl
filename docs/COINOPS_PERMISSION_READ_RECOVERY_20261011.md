@@ -113,3 +113,33 @@ nao altera estrategia e nao transforma permission-denied em retryable.
 O coordenador normal retoma o planejamento; o Watchdog confirma o encerramento.
 Publicar web e coordenadores sequencialmente, sem reiniciar o executor nativo
 quando seu grafo nao tiver sido alterado. Nenhuma migration ou secret e exigida.
+
+## Grade protegida parcialmente ocupada sem BUY — 18/12/2026
+
+Uma falha READ_STATE em ASSERT_PROTECTION pode encontrar uma grade íntegra de
+OPEN protegidos e PLANNED vazios, sem BUY residente, inclusive enquanto a admissão
+normal aguarda capacidade. Exigir N/N OPEN ou uma BUY nesse estado impedia a
+recuperação apesar de todas as posições permanecerem protegidas.
+
+Para ASSERT_PROTECTION_FAILED / ASSERT_PROTECTION / PERMISSION_DENIED exatos,
+a prova OPEN + PLANNED vazio já usada em ARM_ENTRY também se aplica. Exigir
+conjunto físico 1..N completo, ao menos um OPEN e um PLANNED vazio, exatamente
+um TP NEW próprio por OPEN e zero BUY. MISSED, ARMED, posição residual/parcial,
+slots ausentes/duplicados e ordens desconhecidas permanecem recusados.
+
+Continuam obrigatórios permissões atuais seguras, cutoff de 90s para ordens e
+intenções financeiras, decisões concluídas, ausência de dispatch sem ACK,
+proteção/ownership/valores atuais, configuração estável e duas provas sob lease
+antes do CAS do incidente original. A distribuição física OPEN/PLANNED precisa
+ser idêntica nas duas provas. A retomada registra LIVE_RESUMED com
+recovery_proof=PERMISSION_PROTECTED_IDLE_SETTLED_TWICE, preservado nos exports
+JSON/CSV existentes. Não envia, substitui ou cancela ordens. Capacity Manager e
+filtros de novas entradas continuam independentes; retomar não garante uma BUY
+quando outro gate legítimo impedir sua preparação.
+
+A rejeição histórica não conserva a causa upstream. O journal comprova somente
+READ_STATE / HTTP 503 / PERMISSION_DENIED; isso não autoriza classificá-la como
+transitória nem tornar permission-denied retryable. Uma permissão realmente
+insegura continua bloqueada. Nenhuma migration ou alteração do executor nativo
+é necessária. Publicar web e coordenadores de forma sequencial, validar ciclos
+naturais, reconciliação e TPs e confirmar Watchdog antes de encerrar.

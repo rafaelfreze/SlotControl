@@ -494,8 +494,9 @@ export function assertPermissionReadRecoveryOrders(incident: ReadRecoveryAlert,
     && residents.filter(order => order.side === "SELL").length === topology.slotCount;
   // Zero BUY before planning needs a complete protected OPEN/empty PLANNED grid.
   // Old settled intents and dispatches are proved separately by the caller.
-  const preEntry = incident.code === "COINOPS_LIVE_ARM_ENTRY_FAILED"
-    && incident.details?.stage === "ARM_ENTRY" && topology
+  const preEntry = (incident.code === "COINOPS_LIVE_ARM_ENTRY_FAILED" && incident.details?.stage === "ARM_ENTRY"
+    || incident.code === "COINOPS_LIVE_ASSERT_PROTECTION_FAILED" && incident.details?.stage === "ASSERT_PROTECTION")
+    && topology
     && Number.isInteger(topology.slotCount) && topology.slotCount >= MIN_ENGINE_SLOT_COUNT
     && topology.slotCount <= MAX_ENGINE_SLOT_COUNT
     && topology.openSlotNumbers.length > 0 && (topology.plannedEmptySlotNumbers?.length ?? 0) > 0

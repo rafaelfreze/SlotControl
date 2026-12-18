@@ -25,7 +25,7 @@ test("v22 publishes the observation and recurrence contract without claiming mis
   assert.equal(rule?.evidence_scope, "CURRENT_CODE_CONTRACT");
   const permission = report.datasets.rules.find(row => row.parameter === "production_permission_observation");
   assert.equal(permission?.value, "TYPED_GET_OUTAGE_NO_PERMISSION_OR_WRITE_RETRY");
-  assert.equal(permission?.version, 1);
+  assert.equal(permission?.version, 2);
   assert.match(String(permission?.notes), /create\/cancel não recebem retry/);
   assert.match(String(permission?.notes), /A causa upstream histórica permanece desconhecida/);
   assert.match(String(permission?.notes), /ASSERT_PROTECTION.*BUY já residente/);
@@ -80,4 +80,28 @@ test("v22 exports typed restriction read evidence without claiming permission or
   assert.equal(row?.resolved_at, null);
   assert.equal(row?.trading_engine_id, "engine-b");
   assert.equal(row?.exchange_account_id, "account-a");
+});
+
+import { buildReportPackage } from "./report-package.ts";
+
+test("protected idle permission recovery exports its guarded rule and persisted proof in JSON/CSV", () => {
+  const details = { source: "VERIFIED_READ_RECOVERY", recovery_proof: "PERMISSION_PROTECTED_IDLE_SETTLED_TWICE" };
+  const source = { sources: { robot_v1_live_runs: [{ id: "run", asset: "SOL", symbol: "SOLBRL", status: "ACTIVE",
+      created_at: "2026-12-01T12:00:00Z", trading_engine_id: "engine", exchange_account_id: "account" }],
+    robot_v1_live_events: [{ id: "recovery", run_id: "run", event_type: "LIVE_RESUMED",
+      observed_at: "2026-12-18T12:00:00Z", details, trading_engine_id: "engine", exchange_account_id: "account" }] },
+    incompleteSources: [], warnings: [], generatedAt: "2026-12-18T12:01:00Z", scope: { tenantId: "fixture", userId: "fixture" } };
+  const before = structuredClone(source);
+  const report = buildAuditReport(source, { start: "2026-12-18T00:00:00Z", end: "2026-12-19T00:00:00Z",
+    assets: ["SOL"], environments: ["REAL"] });
+  const rule = report.datasets.rules.find(row => row.parameter === "production_permission_observation");
+  assert.equal(rule?.version, 2);
+  assert.match(String(rule?.notes), /grade física completa.*OPEN.*PLANNED vazios/);
+  assert.match(String(rule?.notes), /Admissão de capacidade permanece independente/);
+  assert.deepEqual(report.datasets.live_execution.find(row => row.id === "recovery")?.details, details);
+  const pack = buildReportPackage(report, { start: "2026-12-18T00:00:00Z", end: "2026-12-19T00:00:00Z", assets: ["SOL"], environments: ["REAL"] }, source.generatedAt, "fixture-sha");
+  for (const name of ["AUDITORIA_COMPLETA.json", "LIVE_EXECUTION.csv"])
+    assert.match(pack.files.find(file => file.name === name)!.content, /PERMISSION_PROTECTED_IDLE_SETTLED_TWICE/);
+  assert.equal(pack.manifest.financial_writes_from_export, 0);
+  assert.deepEqual(source, before);
 });
