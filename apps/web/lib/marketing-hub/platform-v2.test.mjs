@@ -1,3 +1,4 @@
+import * as websiteTraffic from '../../vendor/marketing-1.5.1/website-traffic-source.js';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
@@ -8,10 +9,11 @@ function adapter(){
  const rpcCalls=[],writes=[],exports=[];
  const source={rpc:(name,args)=>{rpcCalls.push({name,args});return Promise.resolve({data:true,error:null});}};
  const mocks={
+ '@/vendor/marketing-1.5.1/website-traffic-source.js':websiteTraffic,
  'server-only':{},
  '@/vendor/marketing-1.3.2/kit.mjs':{addDays:(date,n)=>new Date(new Date(date+'T12:00:00Z').getTime()+n*86400000).toISOString().slice(0,10),emptyDashboard:period=>({period,quality:'complete'})},
  '@/vendor/marketing-1.4.18/model.js':{fromSnapshots:base=>base},
- '@/vendor/marketing-1.4.18/epoch-server.js':{recordEpochActivity:async(db,tenant,input)=>{writes.push({db,tenant,input});return true;},serveEpochExport:async(request,product,db)=>{exports.push({product,db});return new Response(null,{status:204});},readLocalEpochSnapshot:async()=>{throw Error('unavailable');},mergeEpochEngagement:()=>({})},
+ '@/vendor/marketing-1.5.1/epoch-server.js':{recordEpochActivity:async(db,tenant,input)=>{writes.push({db,tenant,input});return true;},serveEpochExport:async(request,product,db)=>{exports.push({product,db});return new Response(null,{status:204});},readLocalEpochSnapshot:async()=>{throw Error('unavailable');},mergeEpochEngagement:()=>({})},
  './website-source':{websiteDb:()=>source,websiteProduct:'coinops'}
  };
  const testModule={exports:{}};const code=ts.transpileModule(readFileSync('lib/marketing-hub/epoch.ts','utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
