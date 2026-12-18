@@ -593,3 +593,9 @@ e apura a partir de novembro: novembro3/dezembro6/janeiro9. Usar o RPC específi
 `correct_thyely_goal_november_start`, com os mesmos guards/lease/CAS/auditoria.
 Manter o gain já reconciliado e a primeira BUY original; não aplicar a exceção
 a outro engine, mesmo símbolo/conta, nem alterar as metas dos demais motores.
+
+## Orgânico 360° V1 — site institucional (18/12/2026)
+
+Novos sites públicos seguem a [norma canônica Orgânico360/SEO](https://github.com/rafaelfreze/onplay-fiscal/blob/main/docs/marketing/seo-organico-360-v1.md) e o [contrato institucional nativo](docs/marketing/platform-measurement-v2.md): identidade/conteúdo factual, canonical, sitemap, robots, dados estruturados coerentes, metadados sociais e integração à Central existente com evidência/cobertura. Preservar design aprovado, privacidade, áreas protegidas e preferências de treinamento; não criar outra Central, crawler residente, cron ou conector Google.
+
+Esta referência alcança somente o site institucional público de CoinOps, sem telemetria de operações autenticadas, preços/assinaturas, apps nativos ou processos financeiros/trading. O collector institucional V2 atual não possui detalhe por provedor IA nem contratoV3: ausência é indisponível, nunca zero; não inferir origem, reconstruir histórico ou ativar flags de outro produto. Evolução exige extensão institucional compatível do contrato compartilhado e receiver/banco/export nativos, não instalação incidental de um SDK ou cópia de schema externo. Nenhuma mudança de treinamento, engine ou operação decorre deste padrão.
