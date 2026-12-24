@@ -1,12 +1,13 @@
 import * as capturedMonthly from "./monthly-read-recovery.ts";
 import * as closedCycleMetadata from "./closed-cycle-metadata-recovery.ts";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import * as slotTopology from "./engine-slot-topology.ts";
 import ts from "typescript";
 import { verifiedReadRecoveryAlert, isPermissionStateReadRecovery, assertPermissionReadRecoveryOrders,
-  operatorRecoveryAlert, isAccountBudgetAlertRecovery, isCapitalAuditReadRecovery, isAuditEventRecovery, isResetAuditReplayRecovery,
+  operatorRecoveryAlert, isAccountBudgetAlertRecovery, isCapitalAuditReadRecovery, isAuditEventRecovery, isFinalAuditAuthorityRecovery, isResetAuditReplayRecovery,
   isResetMilestoneReadRecovery, isLedgerTlsReadRecovery, isLedgerOriginReadRecovery, isLedgerOrderJsonReadRecovery, isAthProfileReadRecovery, isAthTickerReadRecovery, isRateLimitReadRecovery, isMonthlyPriorityAuditReplayRecovery,
   assertAuditEventRecoveryEvidence, isTradeSnapshotRecovery, isLegacyTradeSnapshotRecovery, legacyTradeSnapshotEntry,
   READ_RECOVERY_DIAGNOSTIC_KEYS, type ReadRecoveryAlert } from "./live-read-recovery.ts";
@@ -167,7 +168,8 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
   capitalAuditRecovery?: boolean; capitalAuditReadDenied?: boolean; capitalAuditIncomplete?: boolean;
   capitalAuditPendingPlan?: boolean; auditEventRecovery?: boolean; auditProofDenied?: boolean;
   auditProofMissing?: boolean; auditEventChanges?: Record<string, unknown>;
-  auditEventLateChanges?: Record<string, unknown>; resetReplayRecovery?: boolean; leaseAuditSuccessor?: boolean;
+  auditEventLateChanges?: Record<string, unknown>; resetReplayRecovery?: boolean; leaseAuditSuccessor?: boolean; authorityAuditSuccessor?: boolean;
+  authorityResetPending?: boolean; authorityResetLatePending?: boolean; authorityResetDenied?: boolean; authorityChildSuccessor?: boolean;
   resetMilestoneChanges?: Record<string, unknown>; resetMilestoneLateChanges?: Record<string, unknown>;
   resetMilestoneMissing?: boolean; resetMilestoneDenied?: boolean;
   predecessorChanges?: Record<string, unknown>; successorChanges?: Record<string, unknown>;
@@ -198,8 +200,8 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
     created_at: new Date(now - 86_400_000).toISOString(), slot_count: 25, ath_period_key: goal.period,
     config_snapshot: options.athRecovery ? { gain_rate: .055, normal_spacing_rate: .015, post_ath_spacing_rate: .03,
       regime: "NORMAL", source_config_version: 3, ath_price: 296, ath_source: "CONFIRMED_HISTORY" } : {},
-    previous_run_id: options.resetReplayRecovery || options.leaseAuditSuccessor ? "64b267d0-3897-4783-a07e-69c427472f81" : null,
-    reset_idempotency_key: options.resetReplayRecovery ? "RESET:64b267d0-3897-4783-a07e-69c427472f81:owned:old-final-tp" : null };
+    previous_run_id: options.resetReplayRecovery || options.authorityAuditSuccessor || options.leaseAuditSuccessor ? "64b267d0-3897-4783-a07e-69c427472f81" : null,
+    reset_idempotency_key: options.resetReplayRecovery || options.authorityAuditSuccessor ? "RESET:64b267d0-3897-4783-a07e-69c427472f81:owned:old-final-tp" : null };
   if (options.monthlyAuditRecovery) Object.assign(run.config_snapshot, { slot_goal_state: goal,
     monthly_priority_rollover: { ...monthlyCheckpoint, observed_at: new Date(now).toISOString() } });
   const engine = { ...scope, id: "engine-a", hard_cap_quote: options.exposureCap ?? 275, base_asset: "SOL", status: "ACTIVE",
@@ -287,6 +289,7 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
   let auditProofReads = 0;
   let resetMilestoneReads = 0;
   let lineageReads = 0;
+  let authorityResetReads = 0;
   let athReads = 0;
   let monthlyEventReads = 0;
   const settledProof = options.ratePrepared || options.operatorRecovery || options.budgetMetadataRecovery || options.capitalAuditRecovery || options.athRecovery
@@ -329,7 +332,10 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
       } else if (table === "robot_v1_live_alerts") data = options.casLost || options.readPathAddedAtCas
         && filters["details->>read_path"] === null ? [] : [{ id: "incident" }];
       else if (table === "robot_v1_live_runs") {
-        if (!mutation && options.resetReplayRecovery && (filters.id === run.previous_run_id || filters.previous_run_id)) {
+        if (!mutation && (options.resetReplayRecovery || options.authorityAuditSuccessor) && (filters.id === run.previous_run_id || filters.previous_run_id)) {
+          if (options.authorityAuditSuccessor && filters.previous_run_id === run.id) {
+            calls.push("authority-child-read"); return { data: options.authorityChildSuccessor ? [{ id: "unexpected-child" }] : [], error: null };
+          }
           for (const key of ["product_id", "tenant_id", "user_id", "operator_id", "exchange_account_id", "trading_engine_id", "quote_asset"])
             assert.equal(filters[key], scope[key as keyof typeof scope]);
           lineageReads++; calls.push(filters.previous_run_id ? "successor-proof-read" : "predecessor-proof-read");
@@ -375,6 +381,15 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
         assert.equal(filters.trading_engine_id, "engine-a");
         assert.equal(filters.exchange_account_id, "account-a");
         assert.equal(filters.operator_id, "operator");
+        if (table === "robot_v1_strategy_decisions" && Array.isArray(filters.action_type) && filters.action_type[0] === "COMPLETE_CYCLE") {
+          calls.push("authority-reset-intent-read"); authorityResetReads++;
+          assert.deepEqual(filters.cycle_id, [run.previous_run_id, run.id]);
+          assert.deepEqual(filters.action_type, ["COMPLETE_CYCLE", "REANCHOR"]);
+          assert.equal(filters.environment, "REAL"); assert.equal(filters.or, "result.neq.COMPLETED,result.is.null");
+          return { data: options.authorityResetDenied ? null
+            : options.authorityResetPending || options.authorityResetLatePending && authorityResetReads > 1 ? [{ id: "pending-reset" }] : [],
+            error: options.authorityResetDenied ? { code: "42501" } : null };
+        }
         assert.equal(filters.cycle_id, undefined, "another run's unsettled dispatch must not be hidden");
         if (table === "robot_v1_strategy_decisions") {
           assert.equal(filters.environment, "REAL");
@@ -539,9 +554,9 @@ function fixture(options: { alerts?: Array<ReadRecoveryAlert[]>; healthy?: boole
     "./live-read-error": readErrors,
     "./rate-limit-read-recovery": { proveUndispatchedRateLimitEntry },
     "./live-bnb-fee-balance": { liveBnbFeeBalanceCheck },
-    "node:crypto": { randomUUID: () => "lease" },
+    "node:crypto": { randomUUID: () => "lease", createHash },
     "./live-read-recovery": { verifiedReadRecoveryAlert, isPermissionStateReadRecovery, assertPermissionReadRecoveryOrders,
-      operatorRecoveryAlert, isAccountBudgetAlertRecovery, isCapitalAuditReadRecovery, isAuditEventRecovery, isResetAuditReplayRecovery,
+      operatorRecoveryAlert, isAccountBudgetAlertRecovery, isCapitalAuditReadRecovery, isAuditEventRecovery, isFinalAuditAuthorityRecovery, isResetAuditReplayRecovery,
       isResetMilestoneReadRecovery, isLedgerTlsReadRecovery, isLedgerOriginReadRecovery, isLedgerOrderJsonReadRecovery, isAthProfileReadRecovery, isAthTickerReadRecovery, isRateLimitReadRecovery, isMonthlyPriorityAuditReplayRecovery,
       assertAuditEventRecoveryEvidence, isTradeSnapshotRecovery, isLegacyTradeSnapshotRecovery, legacyTradeSnapshotEntry,
       READ_RECOVERY_DIAGNOSTIC_KEYS },
@@ -1352,8 +1367,8 @@ test("audit recovery with delayed DB ingestion keeps financial proofs and exact 
   assert.equal(changed.writes.some(w => w.data.kill_switch === false), false);
 });
 
-test("audit lease loss resumes only an original run with two fresh reconciled and settled proofs", async () => {
-  const code = "COINOPS_LIVE_LEASE_LOST";
+for (const code of ["COINOPS_LIVE_LEASE_LOST", "COINOPS_COORDINATOR_WRITE_AUTHORITY_LOST"])
+test(code + " resumes only an original run with two fresh reconciled and settled proofs", async () => {
   const when = new Date(Date.now() - 60_000).toISOString();
   const incident = { ...known, code, first_seen_at: when, last_seen_at: when,
     details: { stage: "AUDIT_EVENT", root_code: code } };
@@ -1366,6 +1381,9 @@ test("audit lease loss resumes only an original run with two fresh reconciled an
   assert.equal(safe.writes.some(w => ["robot_v1_live_orders", "robot_v1_live_slots", "robot_v1_live_slot_accounts",
     "robot_v1_strategy_decisions", "account_order_budget_reservations"].includes(w.table)), false);
   for (const change of [{ leaseAuditSuccessor: true }, { auditProofMissing: true }, { auditProofDenied: true },
+    { auditEventChanges: { observed_at: new Date(Date.now() - 151_000).toISOString() } },
+    { auditEventChanges: { observed_at: new Date(Date.now() + 60_000).toISOString() } },
+    { auditEventChanges: { run_id: "other" } },
     { auditEventLateChanges: { trading_engine_id: "other" } }, { operatorPendingDispatch: true },
     { operatorLatePendingDispatch: true }, { operatorLateUnsettledDecision: true }, { missingTp: true },
     { missingSlot: true }, { healthy: false }, { configPending: true }, { exposureCap: 5 }]) {
@@ -1376,6 +1394,32 @@ test("audit lease loss resumes only an original run with two fresh reconciled an
   const changed = fixture({ ...options, alerts: [[incident], [{ ...incident, details: { ...incident.details, stage: "POST_ORDER" } }]] });
   await assert.rejects(changed.run(), /INCIDENT_CHANGED/);
   assert.equal(changed.writes.some(w => w.data.kill_switch === false), false);
+});
+
+for (const code of ["COINOPS_LIVE_LEASE_LOST", "COINOPS_COORDINATOR_WRITE_AUTHORITY_LOST"])
+test(code + " successor requires identical old milestone and settled reset lineage twice", async () => {
+  const when = new Date(Date.now() - 60_000).toISOString();
+  const incident = { ...known, code, first_seen_at: when, last_seen_at: when,
+    details: { stage: "AUDIT_EVENT", root_code: code } };
+  const options = { alerts: [[incident]], auditEventRecovery: true, authorityAuditSuccessor: true, caixetaLayout: true };
+  const safe = fixture(options), financial = structuredClone([safe.orders, safe.slots]);
+  assert.equal((await safe.run()).status, "RESUMED");
+  assert.deepEqual([safe.orders, safe.slots], financial);
+  assert.equal(safe.calls.filter(c => c === "reset-milestone-read").length, 2);
+  assert.equal(safe.calls.filter(c => c === "authority-reset-intent-read").length, 2);
+  assert.equal(safe.calls.filter(c => c === "authority-child-read").length, 2);
+  assert.equal(safe.writes.some(w => ["robot_v1_live_orders", "robot_v1_live_slots", "robot_v1_strategy_decisions"].includes(w.table)), false);
+  for (const change of [{ resetMilestoneMissing: true }, { resetMilestoneDenied: true },
+    { resetMilestoneChanges: { observed_at: new Date(Date.now() - 10_000).toISOString() } },
+    { resetMilestoneChanges: { trading_engine_id: "foreign" } },
+    { resetMilestoneLateChanges: { observed_at: new Date(Date.now() - 86_398_000).toISOString() } },
+    { predecessorChanges: { status: "ACTIVE" } }, { secondSuccessor: true }, { lineageDenied: true },
+    { lineageLateChanges: true }, { authorityResetPending: true }, { authorityResetLatePending: true },
+    { authorityResetDenied: true }, { authorityChildSuccessor: true }, { milestoneLeaseLost: true },
+    { operatorPendingDispatch: true }, { operatorLateUnsettledDecision: true }, { missingTp: true }]) {
+    const blocked = fixture({ ...options, ...change }); await assert.rejects(blocked.run());
+    assert.equal(blocked.writes.some(w => w.data.kill_switch === false), false, JSON.stringify(change));
+  }
 });
 
 test("audit recovery never opens entries on stale/foreign/missing proof, hard reads, unsettled finance or changed incident", async () => {

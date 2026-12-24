@@ -532,11 +532,12 @@ test("new capital audit exhaustion requires its exact GET path and stage; hard r
 const auditCode = "COINOPS_LIVE_EVENT_PERSIST_FAILED";
 const auditDetails = { stage: "AUDIT_EVENT", root_code: auditCode };
 
-test("lease loss is recoverable only for the exact unclassified final audit boundary", () => {
-  const code = "COINOPS_LIVE_LEASE_LOST";
+for (const code of ["COINOPS_LIVE_LEASE_LOST", "COINOPS_COORDINATOR_WRITE_AUTHORITY_LOST"])
+test(code + " is recoverable only for the exact unclassified final audit boundary", () => {
   const details = { stage: "AUDIT_EVENT", root_code: code };
   assert.equal(isAuditEventRecovery(code, details), true);
   assert.equal(mayRecoverReadOutage("ACTIVE", "OK", code, details), true);
+  assert.equal(isAuditEventRecovery(code, undefined), false);
   for (const change of [{ stage: "PROTECT_TP" }, { stage: "POST_ORDER" }, { stage: "ARM_ENTRY" },
     { root_code: "COINOPS_LIVE_EVENT_PERSIST_FAILED" }, { read_path: "ledger/reset_recovery_milestone" },
     { audit_reason: "READBACK_MISMATCH" }, { audit_event_type: "RESET_RECOVERED" },

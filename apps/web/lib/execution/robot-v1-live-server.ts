@@ -17,7 +17,7 @@ import { readLiveExecutorState, readLiveExecutorOrder, readLiveExecutorTrades, r
   type LiveTrade, type LiveExecutorState } from "./live-executor-transport";
 import { loadLiveEngineExecutorStatus } from "./live-executor-health";
 import { verifiedReadRecoveryAlert, operatorRecoveryAlert, isPermissionStateReadRecovery, assertPermissionReadRecoveryOrders,
-  isAccountBudgetAlertRecovery, isCapitalAuditReadRecovery, isAuditEventRecovery, isResetAuditReplayRecovery,
+  isAccountBudgetAlertRecovery, isCapitalAuditReadRecovery, isAuditEventRecovery, isFinalAuditAuthorityRecovery, isResetAuditReplayRecovery,
   isResetMilestoneReadRecovery,
   isMonthlyPriorityAuditReplayRecovery,
   isLedgerTlsReadRecovery, isLedgerOriginReadRecovery, isLedgerOrderJsonReadRecovery, isAthProfileReadRecovery, isAthTickerReadRecovery, isRateLimitReadRecovery,
@@ -3224,7 +3224,8 @@ async function assertMonthlyPriorityAuditRecovery(service: Service, run: Run, in
 async function assertResetAuditReplayRecovery(service: Service, run: Run, incident: ReadRecoveryAlert) {
   const fail = (): never => { throw new Error("COINOPS_LIVE_RESET_AUDIT_RECOVERY_UNPROVEN"); };
   const replay = isResetAuditReplayRecovery(incident.code, incident.details);
-  if (!(replay || isResetMilestoneReadRecovery(incident.code, incident.details)) || !run.previous_run_id
+  const authoritySuccessor = isFinalAuditAuthorityRecovery(incident.code, incident.details) && run.previous_run_id !== null;
+  if (!(replay || authoritySuccessor || isResetMilestoneReadRecovery(incident.code, incident.details)) || !run.previous_run_id
     || replay && incident.details?.audit_event_key !== `RESET_RECOVERED:${run.previous_run_id}`
     || typeof run.reset_idempotency_key !== "string"
     || !run.reset_idempotency_key.startsWith(`RESET:${run.previous_run_id}:`)) return fail();
@@ -3236,7 +3237,7 @@ async function assertResetAuditReplayRecovery(service: Service, run: Run, incide
   // lineage/current financial proof below; the normal engine records its
   // first milestone later. A replay mismatch always needs the old exact row.
   if (![first, last].every(Number.isFinite)
-    || replay && (!milestone || Date.parse(milestone.observed_at) >= Math.min(first, last))) return fail();
+    || (replay || authoritySuccessor) && (!milestone || Date.parse(milestone.observed_at) >= Math.min(first, last))) return fail();
   const columns = "id,product_id,tenant_id,user_id,operator_id,exchange_account_id,trading_engine_id,quote_asset,asset,symbol,status,slot_count,created_at,completed_at,previous_run_id,reset_idempotency_key";
   const scopedRuns = () => {
     let query = service.from("robot_v1_live_runs").select(columns);
@@ -3285,6 +3286,23 @@ async function assertResetAuditReplayRecovery(service: Service, run: Run, incide
     || successor.reset_idempotency_key !== run.reset_idempotency_key || successor.created_at !== run.created_at
     || ![created, previousCreated, completed].every(Number.isFinite)
     || previousCreated > completed || completed > created) return fail();
+  if (authoritySuccessor) {
+    // Reset bookkeeping is not covered by the financial dispatch proof. A
+    // pending reset or any child of this ACTIVE run is not a settled lineage.
+    const resets = await service.from("robot_v1_strategy_decisions").select("id")
+      .eq("product_id", run.product_id).eq("tenant_id", run.tenant_id).eq("user_id", run.user_id)
+      .eq("operator_id", run.operator_id).eq("exchange_account_id", run.exchange_account_id)
+      .eq("trading_engine_id", run.trading_engine_id).eq("environment", "REAL")
+      .in("cycle_id", [run.previous_run_id, run.id]).in("action_type", ["COMPLETE_CYCLE", "REANCHOR"])
+      .or("result.neq.COMPLETED,result.is.null").limit(1).abortSignal(AbortSignal.timeout(5_000));
+    const children = await scopedRuns().eq("previous_run_id", run.id).limit(1).abortSignal(AbortSignal.timeout(5_000));
+    if (resets.error || children.error || !Array.isArray(resets.data) || !Array.isArray(children.data)
+      || resets.data.length || children.data.length) return fail();
+  }
+  const lineage = [old, successor].map(row => columns.split(",").map(key => row[key as keyof ResetLineage] ?? null));
+  const marker = milestone ? [milestone.run_id, milestone.event_key, milestone.event_type, milestone.slot_number,
+    milestone.observed_at, milestone.details.previous_run_id, milestone.details.open_positions, milestone.details.resident_buy_count] : null;
+  return createHash("sha256").update(JSON.stringify([marker, lineage])).digest("hex");
 }
 
 /** One captured GET failure;409 remains hard and never inherits mutation retry.
@@ -3433,13 +3451,14 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
       await loadAthProfile(service, athScope(run), "REAL", run.asset), run) : null;
     const auditEventRecovery = Boolean(recoveryIncident && (isAuditEventRecovery(recoveryIncident.code, recoveryIncident.details)
       || isResetMilestoneReadRecovery(recoveryIncident.code, recoveryIncident.details)));
-    // AUDIT_EVENT also covers the successor-run reset milestone. A legacy
-    // LEASE_LOST has no event identity, so only an original run proves this
-    // was the final RECONCILED boundary; successors remain fail-closed.
-    if (auditEventRecovery && recoveryIncident?.code === "COINOPS_LIVE_LEASE_LOST"
-      && run.previous_run_id !== null) throw new Error("COINOPS_LIVE_AUDIT_LEASE_RECOVERY_UNPROVEN");
+    // Successors additionally require their exact immutable pre-incident reset
+    // milestone and a settled sole lineage, proved identically twice below.
+    const authoritySuccessorRecovery = auditEventRecovery
+      && isFinalAuditAuthorityRecovery(recoveryIncident?.code ?? null, recoveryIncident?.details)
+      && run.previous_run_id !== null;
+    let authoritySuccessorProof: string | undefined;
     const resetAuditReplayRecovery = Boolean(recoveryIncident
-      && (isResetAuditReplayRecovery(recoveryIncident.code, recoveryIncident.details)
+      && (authoritySuccessorRecovery || isResetAuditReplayRecovery(recoveryIncident.code, recoveryIncident.details)
         || isResetMilestoneReadRecovery(recoveryIncident.code, recoveryIncident.details)));
     const monthlyAuditReplayRecovery = Boolean(recoveryIncident
       && isMonthlyPriorityAuditReplayRecovery(recoveryIncident.code, recoveryIncident.details));
@@ -3459,7 +3478,10 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
     if (auditEventRecovery) {
       await assertSettledOperatorRecovery(service, run, ledger);
       await assertFreshAuditRecovery(service, run, recoveryIncident!);
-      if (resetAuditReplayRecovery) await assertResetAuditReplayRecovery(service, run, recoveryIncident!);
+      if (resetAuditReplayRecovery) {
+        const proof = await assertResetAuditReplayRecovery(service, run, recoveryIncident!);
+        if (authoritySuccessorRecovery) authoritySuccessorProof = proof;
+      }
       if (monthlyAuditReplayRecovery) await assertMonthlyPriorityAuditRecovery(service, run, recoveryIncident!, ledger);
     }
     const state = await readLiveExecutorState(run);
@@ -3500,7 +3522,11 @@ async function resumeLiveRunImpl(runId: string, userId: string, asset: V1Asset,
     if (capitalAuditRecovery) await readCapitalRefreshEvents(service, run);
     if (auditEventRecovery) {
       await assertFreshAuditRecovery(service, run, recoveryIncident!);
-      if (resetAuditReplayRecovery) await assertResetAuditReplayRecovery(service, run, recoveryIncident!);
+      if (resetAuditReplayRecovery) {
+        const proof = await assertResetAuditReplayRecovery(service, run, recoveryIncident!);
+        if (authoritySuccessorRecovery && (!authoritySuccessorProof || authoritySuccessorProof !== proof))
+          throw new Error("COINOPS_LIVE_AUDIT_AUTHORITY_SUCCESSOR_UNPROVEN");
+      }
       if (monthlyAuditReplayRecovery) await assertMonthlyPriorityAuditRecovery(service, run, recoveryIncident!, ledger);
     }
     // Recheck after the external reads: a new/changed critical condition must

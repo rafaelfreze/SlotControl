@@ -114,3 +114,13 @@ Validação offline concluída nesta entrega:
 O fechamento operacional depende da evidência posterior ao deploy, não dos testes
 offline. O evento histórico ausente permanece ausente; somente os novos checkpoints
 podem comprovar o estado financeiro atual.
+
+## Coordenador distribuído — 24/12/2026
+
+A recuperação final estreita também reconhece COINOPS_COORDINATOR_WRITE_AUTHORITY_LOST, além de COINOPS_LIVE_LEASE_LOST: código/root idênticos, estágio AUDIT_EVENT e ausência de diagnóstico conflitante de leitura, provider ou evento. Run original sem predecessor qualifica diretamente. Successor exige marco RESET_RECOVERED íntegro anterior ao incidente, predecessor COMPLETED e único successor atual; decisões COMPLETE_CYCLE/REANCHOR pendentes e qualquer filho do run atual impedem recuperação. Marco e lineage precisam produzir fingerprint idêntico nas duas provas. Ausência de marco permanece bloqueada neste ramo. Outros estágios financeiros não herdam a exceção.
+
+O coordenador normal primeiro reconcilia com entradas fechadas. Exigem-se checkpoint posterior e fresco RECONCILED/next=KILL_SWITCH duas vezes, decisões/dispatch assentados duas vezes, slots/ownership/TP/caps/configuração e CAS do mesmo incidente. Nova autoridade com geração/fencing é obrigatória; lease expirada e writer antigo continuam recusados pelo banco e executor. Não repetir ordem nem append histórico.
+
+O wrapper histórico não distingue expiração, falha do RPC ou mudança de autoridade; não atribuir causa upstream sem evidência. Corrige-se a classificação de recuperação automática do código distribuído no mesmo limite final protegido.
+
+Na arquitetura Node, atualizar bundles dos coordenadores sequencialmente; publicação somente web não muda o loop persistente. Executor nativo/fencing ficam inalterados. Preservar rollback e validar recuperação natural, Watchdog, ordens e irmãos. Instalar pelo fluxo oficial, protegendo recursos dos serviços existentes durante o processo temporário de instalação.

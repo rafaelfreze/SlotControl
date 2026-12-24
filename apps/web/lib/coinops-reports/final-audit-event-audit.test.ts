@@ -27,7 +27,7 @@ test("v28 declares final-event-only bounded persistence and exact guarded recove
   const recovery = report.datasets.rules.find(row => row.parameter === "audit_event_guarded_recovery")!;
   assert.equal(persistence.version, 1);
   assert.equal(persistence.value, "IMMUTABLE_SCOPED_WRITE_READBACK_BOUNDED_RETRY");
-  assert.equal(recovery.version, 2);
+  assert.equal(recovery.version, 3);
   assert.equal(recovery.value, "FRESH_RECONCILIATION_AND_SETTLED_FINANCE_UNDER_CAS");
   for (const rule of [persistence, recovery]) {
     assert.equal(rule.environment, "REAL");
@@ -39,7 +39,7 @@ test("v28 declares final-event-only bounded persistence and exact guarded recove
     /ACK incerto exige GET/, /comparação integral/, /somente a escrita idempotente do evento/,
     /nunca presume HTTP 503/, /não recria evento ausente nem fabrica freshness/])
     assert.match(String(persistence.notes), expression);
-  for (const expression of [/COINOPS_LIVE_EVENT_PERSIST_FAILED em AUDIT_EVENT/, /root_code exato/,
+  for (const expression of [/COINOPS_COORDINATOR_WRITE_AUTHORITY_LOST/, /run original sem predecessor/, /successor continua fechado/, /nunca devolve autoridade ao writer antigo/, /COINOPS_LIVE_EVENT_PERSIST_FAILED em AUDIT_EVENT/, /root_code exato/,
     /RECONCILED novo e fresco/, /COMPLETED e zero dispatch pendente/, /duas vezes/,
     /sob lease e CAS/, /BLOCKED_SAFE somente no engine afetado/, /não executa recovery/])
     assert.match(String(recovery.notes), expression);
