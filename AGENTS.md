@@ -493,7 +493,7 @@ NEXT_PUBLIC_ é público e nunca recebe credencial. Nunca copie secret produtivo
 Toda nova regra operacional, estado de slot, tipo de ordem, mecanismo de execução, regime, meta, aporte, reciclagem, proteção ou comportamento que possa alterar decisões do robô deve ser incorporado à camada de auditoria/relatórios na mesma entrega, com testes correspondentes. Nova regra sem observabilidade/exportação = tarefa incompleta.
 
 - Central: `/relatorios`; exports autenticados em `/api/coinops-reports`, sempre no escopo de produto, tenant e usuário com RLS.
-- Contrato versionado: `apps/web/lib/coinops-reports`, `report_version = 34`, com topologia canônica por engine, progresso cooperativo sem fabricar reconciliação, observação própria coerente de ordens/fills, roteamento e isolamento por shard, evidência de atribuição/retry do trading, proteção da pausa intencional, auditoria final imutável e marcos históricos de reset sem reemissão, autoridade distribuída por motor e supervisão técnica por partição. Declaração de identidade não substitui certificação de runtime, credencial e capacidade; ausência de evidência não é READY. Ao mudar semântica ou formato, versionar e atualizar fontes, regras, checks, CSV/JSON, documentação e testes juntos.
+- Contrato versionado: `apps/web/lib/coinops-reports`, `report_version = 35`, com topologia canônica por engine, progresso cooperativo sem fabricar reconciliação, observação própria coerente de ordens/fills, roteamento e isolamento por shard, evidência de atribuição/retry do trading, proteção da pausa intencional, auditoria final imutável e marcos históricos de reset sem reemissão, autoridade distribuída por motor e supervisão técnica por partição. Inclui o pool de níveis prospectivos dos slots guardados, separado de fills históricos. Declaração de identidade não substitui certificação de runtime, credencial e capacidade; ausência de evidência não é READY. Ao mudar semântica ou formato, versionar e atualizar fontes, regras, checks, CSV/JSON, documentação e testes juntos.
 - Aporte aplicado ao slot da NEXT BUY: o reconciliador oficial pode atualizar quantidade no mesmo preço somente após prova de aporte, BUY sem fills, caps sincronizados e suporte `ONLY_NEW`. OPEN/TP nunca são ampliados; fill concorrente vence a substituição. Ver `docs/COINOPS_NEXT_BUY_CAPITAL_REFRESH.md`. Não usar cancelamento manual, MARKET complementar ou outra implementação de estratégia.
 - Preservar identidade física de slots, histórico imutável, separação SHADOW/TESTNET/REAL e origem da evidência. Lacunas históricas, snapshots atuais e ambiguidades devem ser explícitos; não transformar ausência de evidência em PASS ou zero.
 - Relatório é somente leitura. Nunca iniciar execução, reconciliação com escrita em exchange ou operação financeira para gerar relatório/smoke.
@@ -573,6 +573,21 @@ Preservar PRIMARY/RESERVE, reentrada, preços comprovados e protocolo de uma BUY
 Adoção/virada não reancora o ticker; troca residente só pelo ONLY_NEW/lease/CAS
 oficial. Histórico sem marcador conserva a política original. Ver
 `docs/COINOPS_CUMULATIVE_SLOT_GOALS_20261103.md`.
+
+### Pool de níveis livres — decisão expressa de 24/12/2026
+
+`UNCOMMITTED_LEVEL_POOL_V1`: quem atingiu a meta acumulativa permanece guardado;
+os demais elegíveis reutilizam seus níveis prospectivos livres para manter a
+sequência de entradas. Níveis são permutados independentemente do capital e da
+identidade do slot. CLOSED somente doa com posição zero, TP próprio FILLED já
+creditado, operação reconciliada e nenhuma ordem ativa/ambígua. O proprietário
+guardado recebe apenas uma referência futura na cauda do pool, sem nova BUY,
+sem mudar sequência, gains, aporte ou histórico. OPEN/partial/MISSED e níveis
+atravessados não são doadores. Preservar PRIMARY/RESERVE e exceções canônicas.
+Troca residente exige ONLY_NEW, cancelamento confirmado, lease/CAS e readback;
+fill concorrente vence. Não reancorar ao ticker nem criar níveis. Política,
+fontes e papel guardado são auditados no contrato v35. Ver
+`docs/COINOPS_GOAL_HELD_LEVEL_POOL_20261224.md`.
 
 ### Início da apuração em outubro — ajuste autorizado de 03/11/2026
 

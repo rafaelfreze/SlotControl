@@ -38,7 +38,7 @@ test("report v34 exports only scoped current authority and partition diagnostics
   assert.equal(report.datasets.engine_isolation[0]?.snapshot_at, now);
   assert.ok(report.datasets.checks.some((row) => row.code === "COORDINATOR_AUTHORITY_METADATA" && row.status === "PASS"));
   const pack = buildReportPackage(report, filters, now);
-  assert.equal(pack.manifest.report_version, 34);
+  assert.equal(pack.manifest.report_version, 35);
   const csv = pack.files.find((file) => file.name === "ENGINE_ISOLATION.csv")!.content;
   const json = pack.files.find((file) => file.name === "AUDITORIA_COMPLETA.json")!.content;
   assert.match(csv, /authority_native_acked_at/);

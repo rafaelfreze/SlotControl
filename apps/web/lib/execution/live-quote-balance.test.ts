@@ -126,6 +126,7 @@ function fixture(options: { initial?: boolean; free?: number; asset?: "BTC" | "S
     return chain;
   } };
   const dependencies: Record<string, unknown> = {
+    "../coinops-coordinator/context": { coordinatorAuthority: () => null },
     "./partial-entry-recovery": { partialEntryRecoveryIntent: () => null },
     "./market-entry-policy": marketEntryPolicy,
     "./monthly-slot-policy": { monthlyPeriodKey },

@@ -41,7 +41,7 @@ function sources(): AuditInput["sources"] {
 }
 
 test("v29 declares first-writer reset milestone and narrow typed recovery without weakening generic audit comparisons", () => {
-  assert.equal(REPORT_VERSION, 34);
+  assert.equal(REPORT_VERSION, 35);
   const report = buildAuditReport(input(), filters);
   const milestone = report.datasets.rules.find(row => row.parameter === "reset_recovered_milestone_persistence")!;
   const recovery = report.datasets.rules.find(row => row.parameter === "reset_recovered_mismatch_guarded_recovery")!;
@@ -77,8 +77,8 @@ test("v29 CSV/JSON keep historical milestone count one distinct from five curren
   const source = input(sources()), before = structuredClone(source);
   const report = buildAuditReport(source, filters);
   const pack = buildReportPackage(report, filters, generatedAt, "fixture-sha");
-  assert.equal(pack.manifest.report_version, 34);
-  assert.equal(pack.manifest.schema_version, "coinops/robot-v1/reports-v34-coordinator-authority");
+  assert.equal(pack.manifest.report_version, 35);
+  assert.equal(pack.manifest.schema_version, "coinops/robot-v1/reports-v35-uncommitted-level-pool");
   assert.equal(pack.manifest.financial_writes_from_export, 0);
   assert.equal(pack.files.length, 27);
   const json = JSON.parse(pack.files.find(file => file.name === "AUDITORIA_COMPLETA.json")!.content);
@@ -163,7 +163,7 @@ test("v29 does not close a typed reset mismatch or invent recovery from historic
   assert.equal(report.datasets.live_execution.some(row => row.event_type === "LIVE_RESUMED"), false);
   assert.equal(Object.hasOwn(alert.details as Record<string, unknown>, "recovered_at"), false);
   const guard = report.datasets.rules.find(row => row.parameter === "audit_event_guarded_recovery")!;
-  assert.equal(guard.version, 2);
+  assert.equal(guard.version, 3);
   assert.match(String(guard.notes), /mismatch genérico permanece fechado/);
   assert.deepEqual(source, before);
 });

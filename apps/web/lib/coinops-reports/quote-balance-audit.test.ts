@@ -3,7 +3,7 @@ import test from "node:test";
 import { buildAuditReport } from "./report-engine.ts";
 import { REPORT_VERSION } from "./filters.ts";
 test("v23 preserves physical cash and signed historical proof without claiming fill or resetting strategy", () => {
-  assert.equal(REPORT_VERSION, 34);
+  assert.equal(REPORT_VERSION, 35);
   const report = buildAuditReport({ sources: {}, incompleteSources: [], warnings: [],
     generatedAt: "2026-10-07T14:00:00Z", scope: { tenantId: "fixture", userId: "fixture" } },
     { start: "2026-10-07T00:00:00Z", end: "2026-10-08T00:00:00Z", assets: ["BTC", "SOL"], environments: ["REAL"] });
@@ -13,7 +13,7 @@ test("v23 preserves physical cash and signed historical proof without claiming f
   assert.match(String(cash?.notes), /preserva TP\/fills\/reconciliação/);
   assert.match(String(cash?.notes), /não gain\/fill/);
   const recovery = report.datasets.rules.find(row => row.parameter === "unsent_entry_recovery");
-  assert.equal(recovery?.version, 3);
+  assert.equal(recovery?.version, 4);
   assert.match(String(recovery?.notes), /arquivado, não apagado/);
   assert.match(String(recovery?.notes), /journal do runtime fixado/);
   const fees = report.datasets.rules.find(row => row.parameter === "physical_spot_bnb_fee_reserve");

@@ -31,9 +31,10 @@ import { readResetRecoveryMilestone } from "./live-reset-recovery";
 import { sameMonthlyGoal, monthlyPriorityEventKey, assertMonthlyPriorityAuditRecoveryEvidence } from "./monthly-priority-audit";
 import { loadMonthlySlotStatuses } from "./monthly-slot-server";
 import { monthlyPeriodKey, ENTRY_PRIORITY_POLICY } from "./monthly-slot-policy";
+import { settledGoalHeldLevel } from "./goal-held-level-pool";
 import { liveClientOrderId, liveEngineOrderPrefix, liveUncoveredQuantity,
   LIVE_ACTIVE_ORDER_STATUSES, LIVE_TERMINAL_ORDER_STATUSES } from "./robot-v1-live-cycle";
-import { STRATEGY_VERSION, ENTRY_MARKET_POLICY, planStrategyMissedMarketEntry, calculateStrategyTakeProfit, allocateMonthlyEntryLevels, planStrategyInitialEntry, planStrategyNextEntry,
+import { STRATEGY_VERSION, ENTRY_MARKET_POLICY, ENTRY_LEVEL_POOL_POLICY, planStrategyMissedMarketEntry, calculateStrategyTakeProfit, allocateMonthlyEntryLevels, planStrategyInitialEntry, planStrategyNextEntry,
   planStrategyPostAthNextEntry, planStrategyTakeProfit, planStrategyClosedSlot,
   type StrategyCandidate, type StrategyDecision } from "./strategy-engine";
 import { persistStrategyDecision, dispatchStrategyDecision,
@@ -2028,6 +2029,11 @@ async function armNextEntry(service: Service, run: Run, ledger: Ledger,
     const value = { ...candidate(slot, account, rank.operationalRank, rank.monthlyTargetReached, rank.eligibleForNewEntry),
       monthlyGainCount: rank.monthlyGainCount!, lifetimeGainCount: rank.lifetimeGainCount, priorityGainCount: rank.priorityGainCount,
       balanceQuote: Math.min(amount(account.balance_brl), amount(prep.max_order_notional_brl)) };
+    value.levelPoolAvailable = rank.goal?.policy === "CUMULATIVE_LIFETIME_V1" && settledGoalHeldLevel(slot,
+      ledger.orders.filter(order => order.slot_id === slot.id), rank.monthlyTargetReached, rank.eligibleForNewEntry);
+    // Goal eligibility is computed afresh, but a donor keeps its persisted
+    // informational rank. A just-credited CLOSED may still have its old rank.
+    if (value.levelPoolAvailable) value.operationalRank = slot.operational_rank;
     const authorization=run.config_snapshot.market_entry_authorization as Record<string,unknown>|undefined;
     const authorizedMissed=slot.entry_state==="MISSED" && authorization?.policy===ENTRY_MARKET_POLICY
       && authorization.run_id===run.id && authorization.engine_id===run.trading_engine_id
@@ -2101,7 +2107,8 @@ async function armNextEntry(service: Service, run: Run, ledger: Ledger,
     await reconcileOrder(service,run,order);
     return "MARKET_ENTRY_SUBMITTED";
   }
-  const allocation = allocateMonthlyEntryLevels(context(run, contextKey), candidates, observedFloor, run.entry_regime, resident);
+  const allocation = allocateMonthlyEntryLevels(context(run, contextKey), candidates, observedFloor, run.entry_regime, resident,
+    ENTRY_LEVEL_POOL_POLICY);
   const reallocates = allocation.assignments.some(a => {
     const slot = ledger.slots.find(s => s.id === a.id)!;
     return a.price !== amount(slot.target_buy_price) || (slot.entry_state === "PLANNED" && slot.operational_rank !== a.rank);
@@ -2124,20 +2131,23 @@ async function armNextEntry(service: Service, run: Run, ledger: Ledger,
       if (await holdEntryForQuoteBalance(service, run, selected, state, quantity * desired.price,
         active?.status === "NEW" && observedActive ? reclaimed : 0)) return "QUOTE_BALANCE_HOLD";
     }
-    const planId = createHash("sha256").update(JSON.stringify([ENTRY_PRIORITY_POLICY,run.id,run.entry_regime,period,
+    const planId = createHash("sha256").update(JSON.stringify([ENTRY_PRIORITY_POLICY,ENTRY_LEVEL_POOL_POLICY,run.id,run.entry_regime,period,
       status.map(s => [s.physicalSlotNumber,s.monthlyGainCount,s.lifetimeGainCount,s.monthlyGainTarget]),
-      allocation.assignments.map(a => [a.id,a.price,a.rank])])).digest("hex");
+      allocation.assignments.map(a => [a.id,a.price,a.rank,a.goalHeld === true])])).digest("hex");
     if (allocation.requiresResidentCancel && active) {
       if (!observedActive || state.supports_unfilled_buy_cancel !== true) return "PRIORITY_RESIDENT_CONFIRMATION_PENDING";
       await event(service, run, `ENTRY_PRIORITY:${planId}:REQUESTED`, "ENTRY_PRIORITY_REALLOCATION_REQUESTED", null,
-        { policy: ENTRY_PRIORITY_POLICY, plan_id: planId, period, old_client_order_id: active.client_order_id,
+        { policy: ENTRY_PRIORITY_POLICY, level_pool_policy: ENTRY_LEVEL_POOL_POLICY, plan_id: planId, period, old_client_order_id: active.client_order_id,
           desired_slot_id: allocation.nextCandidateId, assignments: allocation.assignments });
       if (!await cancelOwnedEntry(service, run, active, true)) return "ENTRY_FILLED_DURING_REPLACEMENT";
       await updateSlot(service, run, activeSlot!, { entry_state: "PLANNED" });
       state = await readLiveExecutorState(run);
       if (allocation.assignments.some(a => a.price >= state.price.price)) return "PRIORITY_MARKET_CHANGED";
     }
-    const assignments = allocation.assignments.filter(a => ledger.slots.find(s => s.id === a.id)!.entry_state === "PLANNED");
+    const assignments = allocation.assignments.filter(a => {
+      const slot = ledger.slots.find(s => s.id === a.id)!;
+      return a.goalHeld === true ? slot.entry_state === "CLOSED" : slot.entry_state === "PLANNED";
+    });
     const expected = ledger.slots.map(s => ({ id:s.id,n:s.slot_number,state:s.entry_state,sequence:s.operation_sequence,
       price:amount(s.target_buy_price),reference:amount(s.entry_reference_price),position:amount(s.position_quantity),
       monthly:ranks.get(s.slot_number)!.monthlyGainCount,lifetime:ranks.get(s.slot_number)!.lifetimeGainCount }));
@@ -2145,6 +2155,7 @@ async function armNextEntry(service: Service, run: Run, ledger: Ledger,
     const saved = await service.rpc("allocate_live_monthly_entry_levels", { p_run_id:run.id,p_lease_owner:run.lease_owner,
       p_plan_id:planId,p_period:period,p_expected:expected,p_assignments:assignments,
       p_context:{regime:run.entry_regime,config_version:run.config_version,monthly_target:prep.monthly_target,
+        level_pool_policy:ENTRY_LEVEL_POOL_POLICY,
         ...(status[0]!.goal ? {goal_target:status[0]!.goal.target,goal_policy:status[0]!.goal.policy} : {}),
         shard:run.engine!.executor_shard_id} });
     let committed = saved.data as { price_sources?:Record<string,unknown> } | null;
@@ -2168,10 +2179,11 @@ async function armNextEntry(service: Service, run: Run, ledger: Ledger,
     const reloaded = await runRows(service, run);
     if (assignments.some(a => {
       const s = reloaded.slots.find(s => s.id === a.id);
-      return !s || s.entry_state !== "PLANNED" || amount(s.target_buy_price) !== a.price
+      return !s || s.entry_state !== (a.goalHeld === true ? "CLOSED" : "PLANNED") || amount(s.target_buy_price) !== a.price
         || amount(s.entry_reference_price) !== a.price || s.operational_rank !== a.rank;
     })) throw new Error("COINOPS_LIVE_ENTRY_PRIORITY_READBACK_MISMATCH");
     run.config_snapshot = { ...run.config_snapshot, entry_priority_policy:ENTRY_PRIORITY_POLICY,
+      entry_level_pool_policy:ENTRY_LEVEL_POOL_POLICY,
       entry_price_sources:committed?.price_sources };
     // A single bounded continuation after the atomic DB checkpoint. The normal
     // planner/ownership/dispatch guards remain the only authority to place BUY.

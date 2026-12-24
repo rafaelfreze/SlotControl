@@ -34,6 +34,9 @@ export type StrategyCandidate = {
   /** REAL adapter proof: an uncommitted prospective level, or an explicitly
    * authorized legacy MISSED operation. Never inferred for OPEN/partial. */
   marketEntryEligible?: boolean;
+  /** LIVE proof of a settled, credited CLOSED operation whose prospective
+   * price may be reused while its owner remains guarded by the goal. */
+  levelPoolAvailable?: boolean;
   state: "PLANNED" | "ARMED" | "PARTIALLY_FILLED" | "OPEN" | "CLOSED" | "MISSED";
 };
 export type StrategyResidentBuy = { candidateId: string; executedQuantity: number;
@@ -56,6 +59,7 @@ export type StrategyDecision = {
 };
 
 export const ENTRY_MARKET_POLICY = "PRIORITY_MISSED_MARKET_V1" as const;
+export const ENTRY_LEVEL_POOL_POLICY = "UNCOMMITTED_LEVEL_POOL_V1" as const;
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
@@ -116,8 +120,11 @@ function postAthAllowed(candidates: readonly StrategyCandidate[], residentBuy?: 
  * reanchor. The LIVE adapter must cancel/reconcile an affected resident BEFORE
  * atomically committing this allocation under the run lease. */
 export function allocateMonthlyEntryLevels(context: StrategyContext, candidates: readonly StrategyCandidate[],
-  floor: number, regime: "NORMAL" | "POST_ATH", residentBuy?: StrategyResidentBuy | null) {
+  floor: number, regime: "NORMAL" | "POST_ATH", residentBuy?: StrategyResidentBuy | null,
+  levelPoolPolicy?: typeof ENTRY_LEVEL_POOL_POLICY) {
   assertContext(context); assertCandidates(candidates, context.slotCount);
+  if (levelPoolPolicy !== undefined && levelPoolPolicy !== ENTRY_LEVEL_POOL_POLICY)
+    throw new Error("COINOPS_ENTRY_LEVEL_POOL_POLICY_INVALID");
   if (!Number.isFinite(floor) || floor <= 0) throw new Error("COINOPS_STRATEGY_MARKET_INVALID");
   const resident = candidates.find(s => s.id === residentBuy?.candidateId);
   if (residentBuy && (!resident || !["ARMED", "PARTIALLY_FILLED"].includes(resident.state)
@@ -128,12 +135,18 @@ export function allocateMonthlyEntryLevels(context: StrategyContext, candidates:
   const allowed = regime === "POST_ATH" ? postAthAllowed(candidates, residentBuy) : [...candidates];
   const available = allowed.filter(s => monthlyEligible(s) && ["PLANNED", "ARMED"].includes(s.state) && s.buyPrice < floor);
   for (const s of available) monthlyPriority(s,s);
-  const levels = [...available].sort((a,b) => b.buyPrice-a.buyPrice
+  const guarded = levelPoolPolicy === ENTRY_LEVEL_POOL_POLICY && available.length ? allowed.filter(s =>
+    s.state === "CLOSED" && s.monthlyTargetReached === true && s.monthlyEntryEligible === false
+    && s.levelPoolAvailable === true && s.buyPrice < floor) : [];
+  // Keep every price in a strict permutation. Guarded owners park at the tail;
+  // their money, operation, goal and CLOSED state never follow the price.
+  const levels = [...available, ...guarded].sort((a,b) => b.buyPrice-a.buyPrice
     || Number(b.id === resident?.id)-Number(a.id === resident?.id) || a.slotNumber-b.slotNumber);
   const priority = [...available].sort(monthlyPriority);
-  const assignments = priority.map((s,i) => ({ id: s.id, slotNumber: s.slotNumber,
+  const assignments = [...priority, ...guarded.sort((a,b) => a.slotNumber-b.slotNumber)].map((s,i) => ({ id: s.id, slotNumber: s.slotNumber,
     previousPrice: s.buyPrice, price: levels[i]!.buyPrice, sourceId: levels[i]!.id,
-    sourceOrigin: levels[i]!.levelOrigin ?? levels[i]!.entryOrigin ?? "GRID", rank: s.operationalRank ?? null }));
+    sourceOrigin: levels[i]!.levelOrigin ?? levels[i]!.entryOrigin ?? "GRID", rank: s.operationalRank ?? null,
+    ...(s.state === "CLOSED" ? { goalHeld: true } : {}) }));
   const nextCandidateId = priority[0]?.id ?? null;
   return { assignments, nextCandidateId, held: false, requiresResidentCancel: Boolean(resident && (
     resident.id !== nextCandidateId || assignments.find(s => s.id === resident.id)?.price !== resident.buyPrice)) };

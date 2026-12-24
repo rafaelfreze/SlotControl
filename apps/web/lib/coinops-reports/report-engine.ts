@@ -21,6 +21,7 @@ import { auditPausedEntryEvidence, pausedProtectionDetails } from "./paused-entr
 import { DEFAULT_ENGINE_SLOT_COUNT, validateEngineSlotCount } from "../execution/engine-slot-topology.ts";
 import { largeEngineProgressAudit } from "./large-engine-progress-audit.ts";
 import { auditPartialEntryRecovery } from "./partial-entry-recovery-audit.ts";
+import { auditLevelPoolCheckpoints, levelPoolAllocationAudit, prospectiveLevelAudit } from "./level-pool-audit.ts";
 
 export type ReportEnvironment = "SHADOW" | "TESTNET" | "REAL";
 export type ReportAsset = "BTC" | "SOL";
@@ -84,19 +85,12 @@ function safeDetails(value: unknown): AuditRow {
   ]));
 }
 function entryAllocationAudit(value: unknown): AuditRow | null {
-  const row=object(value);if(row.policy!=="MONTHLY_GAINS_V1")return null;
-  const out:AuditRow={};
-  for(const key of ["policy","plan_id","period","committed_at","old_client_order_id","desired_slot_id","symbol","quote_asset"])
-    if(typeof row[key]==="string"&&!/[\r\n]/.test(row[key] as string))out[key]=row[key];
-  if(Array.isArray(row.assignments)&&row.assignments.length<=100)out.assignments=row.assignments.map(value=>{
-    const a=object(value);return Object.fromEntries(["id","slotNumber","previousPrice","price","rank","sourceId","sourceOrigin"]
-      .filter(k=>typeof a[k]==="string"||typeof a[k]==="number"&&Number.isFinite(a[k] as number)).map(k=>[k,a[k]]));});
-  return out;
+  return levelPoolAllocationAudit(value);
 }
 function entryPriceSourcesAudit(value:unknown) {
   return Object.fromEntries(Object.entries(object(value)).slice(0,100).map(([id,row])=>[id,
-    Object.fromEntries(Object.entries(object(row)).filter(([k,v])=>["run_id","engine_id","slot_id","price","source_origin","plan_id"].includes(k)
-      && (typeof v==="string"||typeof v==="number"&&Number.isFinite(v))))]));
+    Object.fromEntries(Object.entries(object(row)).filter(([k,v])=>["run_id","engine_id","slot_id","source_slot_id","price","source_origin","plan_id","goal_held_level"].includes(k)
+      && (typeof v==="string"||typeof v==="number"&&Number.isFinite(v)||k==="goal_held_level"&&typeof v==="boolean")))]));
 }
 function selected(row: AuditRow, filters: AuditFilters) {
   return filters.environments.includes(str(row.environment) as ReportEnvironment) && (!assetOf(row) || filters.assets.includes(assetOf(row) as ReportAsset));
@@ -416,6 +410,11 @@ export function buildAuditReport(input: AuditInput, filters: AuditFilters, exten
     notes:"Adopted REAL engines: confirmed lifetime DESC below accumulated calendar target from first reconciled BUY; physical ASC tie. Prospective target edits start next competence. Available entry slots all at goal release again; OPEN/partial remain protected. Unadopted and historical snapshots retain their previous goal policy. Regime membership preserved; permutation of uncommitted levels only after exact zero-fill cancel, lease and atomic CAS. Historical snapshots without policy retain legacy meaning.",
     source:"robot_v1_live_runs.config_snapshot.entry_priority_checkpoint + ENTRY_PRIORITY_ALLOCATED" });
   if (filters.environments.includes("REAL")) rules.push({ effective_from: input.generatedAt, environment: "REAL", asset: null,
+    parameter: "uncommitted_entry_level_pool", value: "UNCOMMITTED_LEVEL_POOL_V1", version: 35,
+    evidence_scope: "CURRENT_CODE_CONTRACT_NOT_RETROACTIVE_ADOPTION",
+    source: "robot_v1_live_runs.config_snapshot.entry_level_pool_policy + entry_priority_checkpoint + entry_price_sources",
+    notes: "Níveis prospectivos comprovados são independentes do capital e da identidade física. Proprietário CLOSED que atingiu a meta pode ceder somente nível futuro sem compromisso e permanece CLOSED, com saldo, gain, meta e operação intactos; recebe nível inferior do mesmo pool. Origem sourceId/sourceOrigin, source_slot_id e goal_held_level ficam explícitas. Atribuição não é fill: preços históricos das ordens, fills e operações permanecem imutáveis. Troca de BUY somente pelo ONLY_NEW oficial, fill-wins, lease e CAS; OPEN/partial/TP não participam. Próxima competência usa os níveis prospectivos restaurados e a elegibilidade canônica, sem reancorar ticker ou reescrever ordens. Snapshot sem marcador mantém política anterior, sem PASS presumido." });
+  if (filters.environments.includes("REAL")) rules.push({ effective_from: input.generatedAt, environment: "REAL", asset: null,
     parameter: "entry_priority_watchdog_stale_hold", value: "PRIORITY_WATCHDOG_STALE_HOLD", unit: "enum", version: 1,
     source: "robot_v1_live_alerts:WATCHDOG_RECONCILIATION_STALE + robot_v1_live_events:RECONCILED", evidence_scope: "CURRENT_CODE_CONTRACT",
     notes: "Alerta CRITICAL do Watchdog com escopo exato do ciclo adia a alocação e preserva a BUY residente na pré-checagem. A reconciliação protegida conclui e o Watchdog encerra seu alerta. Rejeição de escopo P0001 concorrente exige a mesma prova. Resposta incerta e demais guardas continuam fechados." });
@@ -709,6 +708,7 @@ export function buildAuditReport(input: AuditInput, filters: AuditFilters, exten
         evidence_basis: "PERSISTED_COINOPS_LIVE_LEDGER", snapshot_at: input.generatedAt,
         ...own(row), ...(rowType === "RUN" ? { reconciliation_checkpoint: largeEngineProgressAudit(row.reconciliation_checkpoint),
           entry_priority_policy:object(row.config_snapshot).entry_priority_policy ?? "LEGACY_PRICE_FIRST",
+          entry_level_pool_policy:object(row.config_snapshot).entry_level_pool_policy ?? null,
           slot_goal_state:object(row.config_snapshot).slot_goal_state ?? null,
           entry_priority_checkpoint:entryAllocationAudit(object(row.config_snapshot).entry_priority_checkpoint),
           entry_price_sources:entryPriceSourcesAudit(object(row.config_snapshot).entry_price_sources) } : {}),
@@ -719,7 +719,7 @@ export function buildAuditReport(input: AuditInput, filters: AuditFilters, exten
         ...(rowType === "EVENT" && (row.event_type === "LIVE_PAUSED"
           || row.event_type === "RECONCILED" && object(row.details).protection_verified !== undefined)
           ? { details: pausedProtectionDetails(row.details) } : {}),
-        ...(rowType === "SLOT" ? slotPresentation.get(str(row.id)) ?? {} : {}) });
+        ...(rowType === "SLOT" ? { ...slotPresentation.get(str(row.id)), ...prospectiveLevelAudit(row, sourceRun) } : {}) });
     }
   };
   const runAsset = (row: AuditRow) => str(liveRunById.get(str(row.run_id))?.asset) as ReportAsset || null;
@@ -944,6 +944,7 @@ export function buildAuditReport(input: AuditInput, filters: AuditFilters, exten
   }
   datasets.checks = buildAuditChecks(datasets, { source: input.sources, incompleteSources, generatedAt: input.generatedAt, filters, allOperations, allCapital, engineSlotCount: input.engineSlotCount });
   datasets.checks.push(...auditPausedEntryEvidence(liveExecution, incompleteSources),...auditPartialEntryRecovery(liveExecution,incompleteSources));
+  datasets.checks.push(...auditLevelPoolCheckpoints(liveExecution, incompleteSources));
   if (preparation) {
     datasets.checks.push({ code: "LIVE_PREPARATION_NATIVE_GATE",
       status: preparation.gate === "LIVE_PREPARATION_READY" ? "PASS" : "WARNING",
