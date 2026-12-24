@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createReadStream } from "node:fs";
 import { readFile, mkdir, lstat, realpath, readdir, link, rename, symlink, chmod, chown, open } from "node:fs/promises";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -129,24 +130,30 @@ async function publicFile(path, bytes, mode = 0o644) {
   try { await fd.chmod(mode); await fd.writeFile(bytes); await fd.sync(); } finally { await fd.close(); }
   await syncDirectory(dirname(path));
 }
+// Public binary integrity must not allocate two complete Node binaries on a
+// 1 GiB trading host. Stream both hashes; bootstrap copying remains explicit.
+export async function hashPublicFile(path) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest("hex");
+}
 async function provisionPublicNode() {
   const original = await realpath(process.execPath), info = await lstat(original);
   if (process.version !== DEPLOYMENT.nodeVersion || process.arch !== "x64" || !info.isFile() || fileMode(info) & 0o022
     || (fileMode(info)&0o555)!==0o555)
     fail("COORDINATOR_DEPLOY_NODE_INVALID");
-  const bytes = await readFile(original);
-  if (digest(bytes) !== DEPLOYMENT.nodeSha256) fail("COORDINATOR_DEPLOY_NODE_INVALID");
+  if (await hashPublicFile(original) !== DEPLOYMENT.nodeSha256) fail("COORDINATOR_DEPLOY_NODE_INVALID");
   for (const path of [DEPLOYMENT.support, join(DEPLOYMENT.support, "node-v24.21.0"), dirname(DEPLOYMENT.node)]) await safeDirectory(path);
   if (!await exists(DEPLOYMENT.node)) {
     // Archive owners may be numeric upstream UIDs. Never chown/chmod the
     // executor's shared inode. Only root-owned code may be hardlinked; all
     // other sources are copied from these exact pinned, already-read bytes.
     if (info.uid === 0) { await link(original, DEPLOYMENT.node); await syncDirectory(dirname(DEPLOYMENT.node)); }
-    else await publicFile(DEPLOYMENT.node, bytes, 0o755);
+    else await publicFile(DEPLOYMENT.node, await readFile(original), 0o755);
   }
   const target = await lstat(DEPLOYMENT.node);
   if (!target.isFile() || target.isSymbolicLink() || target.uid !== 0 || target.mode & 0o022
-    || digest(await readFile(DEPLOYMENT.node)) !== DEPLOYMENT.nodeSha256
+    || await hashPublicFile(DEPLOYMENT.node) !== DEPLOYMENT.nodeSha256
     || run(DEPLOYMENT.node, ["--version"]).trim() !== DEPLOYMENT.nodeVersion) fail("COORDINATOR_DEPLOY_NODE_INVALID");
 }
 async function preflight(release, revision, hash) {

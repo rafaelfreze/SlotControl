@@ -105,3 +105,9 @@ Testes locais: `node --test apps/live-coordinator/test/deployment.test.mjs`.
 Fixtures não executam root/systemd/npm/rede nem leem configurações reais.
 O resultado Windows não substitui a validação da unit/import e drain reais
 no Linux isolado antes da promoção.
+
+## Memória do instalador — 24/12/2026
+
+A integridade do binário Node usa SHA-256 por streaming nas duas leituras, sem manter duas cópias inteiras do executável em RAM. Hash, versão, ownership e permissões continuam obrigatórios; instalação em release nova permanece inativa até preflight/import pelo usuário real e promoção explícita. Em host existente, nenhum binário é copiado. Bootstrap sem hardlink ainda copia somente o binário público validado.
+
+Um cgroup temporário pode conter somente o instalador para preservar os serviços LIVE. Limite não certifica que a instalação cabe: falha mantém a release anterior selecionada, sem fallback ou marker fabricado. Nunca aplicar esse limite às units financeiras nem usar --once como smoke.

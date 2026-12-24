@@ -1,10 +1,11 @@
 import test from "node:test";
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, readdir, writeFile, rm } from "node:fs/promises";
 import { resolve, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import { DEPLOYMENT, parseDeploymentArgs, deploymentMetadata, inspectPublicArtifact, deployCoordinator } from "../deploy/install-release.mjs";
+import { DEPLOYMENT, parseDeploymentArgs, deploymentMetadata, inspectPublicArtifact, deployCoordinator, hashPublicFile } from "../deploy/install-release.mjs";
 import { serviceRuntimePreflight } from "../deploy/runtime-preflight.mjs";
 
 const root=resolve(fileURLToPath(new URL("..",import.meta.url)),"test-results"),revision="a".repeat(40);
@@ -86,4 +87,19 @@ test("systemd service preserves fencing drain, owns one flock, denies native pri
   assert.doesNotMatch(service,/MemoryMax=|MemoryHigh=|CPUQuota=|SUPABASE_SERVICE_ROLE_KEY|\/usr\/local\/bin\/node|KillSignal=SIGKILL/);
   assert.equal(DEPLOYMENT.node,"/usr/local/lib/coinops-coordinator/node-v24.21.0/bin/node");
   assert.equal(DEPLOYMENT.nodeSha256,"7fde7b8afa198da66257f42ee2001d874c7355631e6d1579a5fb5ef1f246df4c");
+});
+
+
+test("public binary hashing is complete, rejects missing files and stays bounded for 128 MiB",async t=>{
+  const f=await fixture(t),path=join(f.dir,"public-binary-fixture"),chunk=Buffer.alloc(1024*1024,0x5a);
+  const expected=createHash("sha256");
+  const file=await import("node:fs/promises").then(fs=>fs.open(path,"w"));
+  try{for(let i=0;i<128;i++){await file.write(chunk);expected.update(chunk);}}finally{await file.close();}
+  const script='import {hashPublicFile} from '+JSON.stringify(new URL("../deploy/install-release.mjs",import.meta.url).href)
+    +';const before=process.memoryUsage().rss;const digest=await hashPublicFile(process.argv[1]);'
+    +'console.log(JSON.stringify({digest,delta:Math.max(process.memoryUsage().rss,process.resourceUsage().maxRSS*1024)-before}));';
+  const result=JSON.parse(execFileSync(process.execPath,["--input-type=module","-e",script,path],{encoding:"utf8"}));
+  assert.equal(result.digest,expected.digest("hex"));assert.ok(result.delta<64*1024*1024,JSON.stringify(result));
+  await writeFile(path,"changed");assert.equal(await hashPublicFile(path),hash("changed"));
+  await assert.rejects(hashPublicFile(join(f.dir,"absent")),{code:"ENOENT"});
 });
